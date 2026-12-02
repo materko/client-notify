@@ -1,0 +1,381 @@
+"""
+- This file holds the parts that all notification modules share.
+- It loads and validates the config, keeps the state file and holds the run lock.
+- It sends e-mail over SMTP and sends the heartbeat to Uptime Kuma.
+- It computes when a reminder is due from the reminder rows of a subscription.
+- Module is the base class of a notification module.
+"""
+
+import datetime as dt
+import json
+import logging
+import logging.handlers
+import os
+import re
+import smtplib
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+from email.message import EmailMessage
+from email.utils import make_msgid
+
+try:
+    import fcntl
+except ImportError:  # Windows: no lock, local tests only
+    fcntl = None
+
+log = logging.getLogger("notifier")
+
+APP_NAME = "client-notification"
+USER_AGENT = f"{APP_NAME}/2.0 (+e-mail reminders)"
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+WEEKDAYS = ["pondelok", "utorok", "streda", "štvrtok", "piatok", "sobota", "nedeľa"]
+
+
+# ----------------------------------------------------------------- texts ---
+
+def fmt_date(d):
+    return f"{WEEKDAYS[d.weekday()]} {d.day}.{d.month}.{d.year}"
+
+
+def when_words(d, today):
+    n = (d - today).days
+    return {0: "dnes", 1: "zajtra", 2: "pozajtra"}.get(n, f"o {n} dní")
+
+
+def valid_email(v):
+    return bool(EMAIL_RE.fullmatch(v or ""))
+
+
+# ----------------------------------------------------------------- files ---
+
+def load_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_json_or_empty(path):
+    return load_json(path) if os.path.exists(path) else {}
+
+
+def save_json(path, data):
+    """Write the file atomically."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def resolve(base_dir, path):
+    if not path:
+        return path
+    return path if os.path.isabs(path) else os.path.join(base_dir, path)
+
+
+class Lock:
+    """Exclusive file lock. wait=False ends the run when another run holds the lock."""
+
+    def __init__(self, path, wait=False):
+        self.path, self.wait, self.f = path, wait, None
+
+    def __enter__(self):
+        if fcntl is None:
+            return self
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self.f = open(self.path, "w")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | (0 if self.wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise SystemExit("Another run holds the lock " + self.path)
+        return self
+
+    def __exit__(self, *exc):
+        if self.f:
+            self.f.close()
+
+
+# ---------------------------------------------------------------- config ---
+
+def default_config():
+    from .modules import MODULES
+    return {
+        "timezone": "Europe/Bratislava",
+        "admin_email": "",
+        "smtp": {"host": "", "port": 587, "security": "starttls", "username": "",
+                 "password_file": "smtp_password", "from": ""},
+        "kuma": {"push_url": ""},
+        "logging": {"level": "INFO", "syslog": False},
+        "late_limit_hours": 12,
+        "modules": {k: m.default_settings() for k, m in MODULES.items()},
+        "recipients": [],
+    }
+
+
+def load_config(path):
+    return resolve_config(load_json(path), os.path.dirname(os.path.abspath(path)))
+
+
+def resolve_config(raw, base):
+    """Return a copy of the config with absolute paths and the settings of every module."""
+    from .modules import MODULES
+    cfg = json.loads(json.dumps(raw))
+    cfg["_base_dir"] = base
+    cfg["state_file"] = resolve(base, cfg.get("state_file", "state.json"))
+    smtp = cfg.setdefault("smtp", {})
+    smtp["password_file"] = resolve(base, smtp.get("password_file", ""))
+    log_cfg = cfg.setdefault("logging", {})
+    log_cfg["file"] = resolve(base, log_cfg.get("file", ""))
+    mods = cfg.setdefault("modules", {})
+    for key, m in MODULES.items():
+        mcfg = mods.setdefault(key, m.default_settings())
+        m.resolve_settings(mcfg, os.path.dirname(cfg["state_file"]))
+    for r in cfg.setdefault("recipients", []):
+        r.setdefault("subscriptions", {})
+    return cfg
+
+
+def check_reminders(who, rems, errors):
+    """Check reminder rows of the form {"days_before": n, "at": "HH:MM"}."""
+    if not rems:
+        errors.append(f"{who}: chýba aspoň jedna pripomienka")
+    for rem in rems or []:
+        try:
+            int(rem["days_before"])
+            dt.time.fromisoformat(rem.get("at", "18:00"))
+        except (KeyError, ValueError, TypeError):
+            errors.append(f"{who}: neplatná pripomienka {rem}")
+
+
+def recipient_errors(r, cfg, who=None):
+    """Return a list of errors for one recipient and all of its subscriptions."""
+    from .modules import MODULES
+    errors = []
+    who = who or r.get("email") or "recipient"
+    if not valid_email(r.get("email")):
+        errors.append(f"{who}: e-mail chýba alebo nie je platný")
+    for key, sub in (r.get("subscriptions") or {}).items():
+        if key not in MODULES:
+            errors.append(f"{who}: neznámy modul '{key}' (povolené: {sorted(MODULES)})")
+            continue
+        errors += MODULES[key].subscription_errors(sub, cfg["modules"][key], f"{who} ({key})")
+    return errors
+
+
+def validate(cfg):
+    errors = []
+    if not cfg.get("admin_email"):
+        errors.append("admin_email is missing")
+    for i, r in enumerate(cfg.get("recipients", [])):
+        errors += recipient_errors(r, cfg, r.get("email") or f"recipients[{i}]")
+    if errors:
+        raise SystemExit("Config error:\n  " + "\n  ".join(errors))
+
+
+def setup_logging(cfg):
+    log_cfg = cfg.get("logging", {})
+    log.setLevel(getattr(logging, str(log_cfg.get("level", "INFO")).upper(), logging.INFO))
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    use_syslog = bool(log_cfg.get("syslog")) and os.path.exists("/dev/log")
+    if sys.stderr.isatty() or not use_syslog:  # under cron, syslog alone is enough
+        h = logging.StreamHandler(sys.stderr)
+        h.setFormatter(fmt)
+        log.addHandler(h)
+    if log_cfg.get("file"):
+        os.makedirs(os.path.dirname(log_cfg["file"]) or ".", exist_ok=True)
+        fh = logging.handlers.RotatingFileHandler(
+            log_cfg["file"], maxBytes=1_000_000, backupCount=5, encoding="utf-8")
+        fh.setFormatter(fmt)
+        log.addHandler(fh)
+    if use_syslog:
+        sh = logging.handlers.SysLogHandler(address="/dev/log")
+        sh.ident = f"{APP_NAME}: "
+        sh.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
+        log.addHandler(sh)
+
+
+def subscribers(cfg, key):
+    """Return [(recipient, subscription)] for the enabled recipients of one module."""
+    return [(r, r["subscriptions"][key]) for r in cfg.get("recipients", [])
+            if r.get("enabled", True) is not False and key in (r.get("subscriptions") or {})]
+
+
+def recipient_key(r):
+    return r.get("id") or r["email"]
+
+
+# ------------------------------------------------------------- schedules ---
+
+def is_due(last_iso, now, interval):
+    """Return True when more than the interval has passed since last_iso (10 minutes tolerance)."""
+    if not last_iso:
+        return True
+    try:
+        last = dt.datetime.fromisoformat(last_iso)
+    except ValueError:
+        return True
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=now.tzinfo)
+    return now - last >= interval - dt.timedelta(minutes=10)
+
+
+def sorted_reminders(rems):
+    return sorted(rems, key=lambda x: (-int(x["days_before"]), dt.time.fromisoformat(x.get("at", "18:00"))))
+
+
+def due_reminder(d, rems, now, late_limit):
+    """Return the index of the last reminder row that is due now for the event date d, or None.
+
+    - rems must come from sorted_reminders().
+    - A reminder that is late by more than late_limit is not sent (e.g. the server was down).
+    """
+    due_idx = due_at = None
+    for idx, rem in enumerate(rems):
+        at = dt.time.fromisoformat(rem.get("at", "18:00"))
+        notify_at = dt.datetime.combine(d - dt.timedelta(days=int(rem["days_before"])), at,
+                                        tzinfo=now.tzinfo)
+        if notify_at <= now:
+            due_idx, due_at = idx, notify_at
+    if due_idx is None or now - due_at > late_limit:
+        return None
+    return due_idx
+
+
+# ------------------------------------------------------------------ http ---
+
+def http_get(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def kuma_push(cfg, ok, msg, ping_ms):
+    url = (cfg.get("kuma") or {}).get("push_url")
+    if not url:
+        return
+    base = url.split("?")[0]
+    q = urllib.parse.urlencode({"status": "up" if ok else "down", "msg": msg[:200],
+                                "ping": int(ping_ms)})
+    try:
+        http_get(f"{base}?{q}", timeout=15)
+    except Exception as e:
+        log.warning("kuma push failed: %s", e)
+
+
+# ------------------------------------------------------------------ mail ---
+
+class Mailer:
+    def __init__(self, cfg, dry_run=False):
+        self.cfg = cfg["smtp"]
+        self.dry_run = dry_run
+
+    def _password(self):
+        if os.environ.get("NOTIFIER_SMTP_PASSWORD"):
+            return os.environ["NOTIFIER_SMTP_PASSWORD"]
+        if self.cfg.get("password_file"):
+            with open(self.cfg["password_file"], encoding="utf-8") as f:
+                return f.read().strip()
+        return self.cfg.get("password", "")
+
+    def send(self, to, subject, body):
+        msg = EmailMessage()
+        msg["From"] = self.cfg["from"]
+        msg["To"] = to
+        msg["Subject"] = subject
+        msg["Message-ID"] = make_msgid(domain=self.cfg["from"].split("@")[-1].strip(">"))
+        msg.set_content(body)
+        if self.dry_run:
+            print(f"----- DRY RUN mail to {to}\nSubject: {subject}\n\n{body}\n-----")
+            return
+        host, port = self.cfg["host"], int(self.cfg.get("port", 587))
+        security = self.cfg.get("security", "starttls")
+        if security == "ssl":
+            smtp = smtplib.SMTP_SSL(host, port, timeout=30)
+        else:
+            smtp = smtplib.SMTP(host, port, timeout=30)
+        with smtp:
+            if security == "starttls":
+                smtp.starttls()
+            if self.cfg.get("username"):
+                smtp.login(self.cfg["username"], self._password())
+            smtp.send_message(msg)
+        log.info("mail sent to=%s subject=%r", to, subject)
+
+
+# ---------------------------------------------------------------- module ---
+
+class RunContext:
+    """What a module gets for one run."""
+
+    def __init__(self, cfg, key, state, mailer, now, force, dry_run):
+        self.cfg = cfg
+        self.key = key
+        self.settings = cfg["modules"][key]
+        self.state = state  # the module part of state.json, the module changes it in place
+        self.mailer = mailer
+        self.now = now
+        self.today = now.date()
+        self.force = force  # set of words from --force <module>.<word>
+        self.dry_run = dry_run
+        self.admin_email = cfg["admin_email"]
+        self.late_limit = dt.timedelta(hours=float(cfg.get("late_limit_hours", 12)))
+        self.subscribers = subscribers(cfg, key)
+
+    def admin_mail(self, subject, body):
+        self.mailer.send(self.admin_email, f"[{APP_NAME}] {subject}", body)
+
+
+class Module:
+    """Base class of a notification module. A module overrides the methods it needs.
+
+    - key is the name in the config (modules.<key>, recipients[].subscriptions.<key>).
+    - title is the name of the module in the web UI and in the admin mails.
+    """
+
+    key = ""
+    title = ""
+    force_words = ()  # words for --force <key>.<word>, for example "page"
+
+    # config
+    def default_settings(self):
+        return {"enabled": True}
+
+    def resolve_settings(self, settings, data_dir):
+        """Make paths in the module settings absolute. data_dir is the directory of state.json."""
+
+    def subscription_errors(self, sub, settings, who):
+        return []
+
+    # run
+    def run(self, ctx):
+        """Do the work of one run. Return (ok, [short notes]). ok=False shows "down" in Kuma."""
+        return True, []
+
+    def upcoming(self, cfg, sub, today, days):
+        """Return [(date, label, source)] with the next events of one subscription."""
+        return []
+
+    # web UI
+    def summary(self, sub):
+        """Return a short text for the list of users."""
+        return self.title
+
+    def form_html(self, cfg, sub, prefix):
+        """Return the HTML inputs of a subscription. Every input name starts with prefix."""
+        return ""
+
+    def form_parse(self, form, old_sub, cfg, prefix):
+        """Return the subscription from the form, or None when the user does not subscribe."""
+        return None
+
+    def settings_html(self, settings, form, prefix):
+        """Return the HTML inputs of the admin settings of the module."""
+        return ""
+
+    def settings_parse(self, form, settings, prefix, errors):
+        """Update settings from the form. Append error texts to errors."""
+
+    def status_rows(self, cfg, state):
+        """Return [(label, text)] for the status table on the admin page."""
+        return []

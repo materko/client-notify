@@ -1,23 +1,20 @@
-#!/usr/bin/env python3
 """
-- This script is the web UI of odpad-notifier.
+- This file is the web UI: python -m notifier.web.
 - Traefik with Authelia sits in front of it and sends the Remote-User, Remote-Email and Remote-Groups headers.
 - Sablier starts the container on the first request and stops it when nobody uses it.
-- A user edits the own subscription: e-mail, waste types, ZKO area and reminder times.
-- Only members of ODPAD_USER_GROUP or of the admin group get access.
-- A member of the admin group also edits the SMTP settings, the check intervals and all users.
-- The web UI writes the same config file that odpad.py reads.
+- A user edits the own contact data and the subscription of each module.
+- Only members of NOTIFIER_USER_GROUP or of the admin group get access.
+- A member of the admin group also edits SMTP, the module settings and all users.
+- The web UI writes the same config file that the hourly run reads.
 - The script uses only the Python standard library.
 """
 
 import datetime as dt
 import hashlib
 import hmac
-import html
 import ipaddress
 import logging
 import os
-import re
 import secrets
 import socketserver
 import sys
@@ -25,77 +22,44 @@ import urllib.parse
 import uuid
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-import odpad
+from . import core
+from .modules import MODULES
+from .ui import checkbox, esc, hidden, number_field, options
 
-try:
-    import fcntl
-except ImportError:  # Windows: no lock, local tests only
-    fcntl = None
-
-CONFIG = os.environ.get("ODPAD_CONFIG", "/data/config.json")
-ADMIN_GROUP = os.environ.get("ODPAD_ADMIN_GROUP", "admins")
-USER_GROUP = os.environ.get("ODPAD_USER_GROUP", "")  # empty = every Authelia user
-LISTEN = os.environ.get("ODPAD_LISTEN", "0.0.0.0:8080")
+CONFIG = os.environ.get("NOTIFIER_CONFIG", "/data/config.json")
+ADMIN_GROUP = os.environ.get("NOTIFIER_ADMIN_GROUP", "admins")
+USER_GROUP = os.environ.get("NOTIFIER_USER_GROUP", "")  # empty = every Authelia user
+LISTEN = os.environ.get("NOTIFIER_LISTEN", "0.0.0.0:8080")
 TRUSTED_NETS = [ipaddress.ip_network(n.strip()) for n in
-                os.environ.get("ODPAD_TRUSTED_NETS", "").split(",") if n.strip()]
+                os.environ.get("NOTIFIER_TRUSTED_NETS", "").split(",") if n.strip()]
 DATA_DIR = os.path.dirname(os.path.abspath(CONFIG))
-MAX_REMINDERS = 4
+APP_TITLE = "Upozornenia"
 
-log = logging.getLogger("odpad-webui")
+log = logging.getLogger("notifier.web")
 
 
 # ---------------------------------------------------------------- config ---
 
-def default_config():
-    return {
-        "timezone": "Europe/Bratislava",
-        "admin_email": "",
-        "page_check": {"url": odpad.PAGE_URL, "interval_hours": 24},
-        "sheets": {"enabled": True, "interval_days": 7},
-        "smtp": {"host": "", "port": 587, "security": "starttls", "username": "",
-                 "password_file": "smtp_password", "from": ""},
-        "kuma": {"push_url": ""},
-        "logging": {"level": "INFO", "syslog": False},
-        "late_limit_hours": 12,
-        "recipients": [],
-    }
-
-
 def read_raw():
-    if os.path.exists(CONFIG):
-        raw = odpad.load_json(CONFIG)
-    else:
-        raw = default_config()
+    raw = core.load_json(CONFIG) if os.path.exists(CONFIG) else core.default_config()
     for r in raw.setdefault("recipients", []):
         r.setdefault("id", uuid.uuid4().hex[:12])
+        r.setdefault("subscriptions", {})
     return raw
 
 
 def write_raw(raw):
-    odpad.save_state(CONFIG, raw)
+    core.save_json(CONFIG, raw)
     os.chmod(CONFIG, 0o600)
 
 
-class ConfigLock:
+def config_lock():
     """Serialise read-modify-write of the config between requests and processes."""
-
-    def __enter__(self):
-        os.makedirs(DATA_DIR, exist_ok=True)
-        self.f = open(CONFIG + ".lock", "w")
-        if fcntl:
-            fcntl.flock(self.f, fcntl.LOCK_EX)
-        return self
-
-    def __exit__(self, *exc):
-        self.f.close()
+    return core.Lock(CONFIG + ".lock", wait=True)
 
 
 def resolved(raw):
-    return odpad.resolve_config(raw, DATA_DIR)
-
-
-def calendar(raw):
-    return odpad.load_json(resolved(raw)["calendar_file"])
+    return core.resolve_config(raw, DATA_DIR)
 
 
 def find(raw, rid=None, username=None):
@@ -118,6 +82,14 @@ def web_secret():
 
 def csrf_token(user):
     return hmac.new(web_secret(), user.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def enabled_modules(cfg):
+    return [(k, m) for k, m in MODULES.items() if cfg["modules"][k].get("enabled", True) is not False]
+
+
+def prefix(key):
+    return f"m_{key}_"
 
 
 # -------------------------------------------------------------- identity ---
@@ -151,6 +123,7 @@ nav{display:flex;gap:1rem;align-items:center;border-bottom:1px solid #ccc;paddin
 nav .who{margin-left:auto;color:#666;font-size:.9rem}
 fieldset{border:1px solid #ddd;border-radius:6px;margin:0 0 1rem;padding:.8rem}
 legend{font-weight:600}
+h3{font-size:1rem;margin:.8rem 0 .3rem}
 label{display:block;margin:.3rem 0}
 input[type=text],input[type=email],input[type=number],input[type=password],select{padding:.3rem;min-width:16rem}
 table{border-collapse:collapse;width:100%}
@@ -163,10 +136,6 @@ button{padding:.4rem .9rem;margin:.2rem .3rem .2rem 0;cursor:pointer}
 """
 
 
-def esc(v):
-    return html.escape("" if v is None else str(v), quote=True)
-
-
 def page(ident, title, body, msg="", errors=()):
     nav = '<a href="/">Moje nastavenia</a>'
     if ident.admin:
@@ -177,98 +146,62 @@ def page(ident, title, body, msg="", errors=()):
             f"<li>{esc(e)}</li>" for e in errors) + "</ul></div>"
     return f"""<!doctype html><html lang="sk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)} – Odpadový kalendár</title><style>{CSS}</style></head><body>
-<nav><b>Odpadový kalendár</b> {nav}<span class="who">{esc(ident.user)}{' (admin)' if ident.admin else ''}</span></nav>
+<title>{esc(title)} – {APP_TITLE}</title><style>{CSS}</style></head><body>
+<nav><b>{APP_TITLE}</b> {nav}<span class="who">{esc(ident.user)}{' (admin)' if ident.admin else ''}</span></nav>
 <h1>{esc(title)}</h1>{notes}{body}</body></html>"""
 
 
-def hidden(name, value):
-    return f'<input type="hidden" name="{esc(name)}" value="{esc(value)}">'
-
-
-def options(pairs, selected):
-    return "".join(f'<option value="{esc(v)}"{" selected" if v == selected else ""}>{esc(t)}</option>'
-                   for v, t in pairs)
-
-
 def recipient_form(ident, raw, r, admin_view):
-    cal = calendar(raw)
-    rid = r.get("id", "")
-    z = r.get("zko") or {}
-    types = "".join(
-        f'<label><input type="checkbox" name="type_{esc(t)}"{" checked" if t in r.get("types", []) else ""}>'
-        f' {esc(label)}</label>' for t, label in cal["types"].items())
-    areas = [("", "– bez oblasti –")] + [(k, a["name"]) for k, a in cal["zko"]["areas"].items()]
-    freqs = [("", "–")] + list(cal["zko"]["frequencies"].items())
-    rems = list(r.get("reminders") or [])
-    rows = ""
-    for i in range(MAX_REMINDERS):
-        rem = rems[i] if i < len(rems) else {}
-        days = "" if not rem else str(int(rem["days_before"]))
-        at = rem.get("at", "18:00") if rem else "18:00"
-        hours = [f"{h:02d}:00" for h in range(24)]
-        if at not in hours:
-            hours.insert(0, at)
-        day_pairs = [("", "– nepoužiť –"), ("0", "v deň termínu")] + [
-            (str(n), f"{n} {'deň' if n == 1 else 'dni' if n < 5 else 'dní'} pred") for n in range(1, 15)]
-        rows += (f"<tr><td><select name=\"rem_days_{i}\">{options(day_pairs, days)}</select></td>"
-                 f"<td><select name=\"rem_at_{i}\">{options([(h, h) for h in hours], at)}</select></td></tr>")
+    cfg = resolved(raw)
     extra = ""
     if admin_view:
         extra = (f'<label>Login v Authelia (prázdne = iba e-mail bez prihlásenia)<br>'
                  f'<input type="text" name="username" value="{esc(r.get("username", ""))}"></label>')
-    by_type = ""
-    if r.get("reminders_by_type"):
-        by_type = ('<p class="muted">Tento príjemca má aj samostatné časy pre: '
-                   + esc(", ".join(r["reminders_by_type"])) + " (upravuje sa v config.json).</p>")
+    modules = "".join(
+        f'<fieldset><legend>{esc(m.title)}</legend>'
+        f'{m.form_html(cfg, (r.get("subscriptions") or {}).get(k), prefix(k))}</fieldset>'
+        for k, m in enabled_modules(cfg))
     return f"""
 <form method="post" action="/save">
-{hidden("csrf", csrf_token(ident.user))}{hidden("id", rid)}{hidden("admin_view", "1" if admin_view else "")}
+{hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}{hidden("admin_view", "1" if admin_view else "")}
 <fieldset><legend>Kontakt</legend>
 <label>E-mail<br><input type="email" name="email" required value="{esc(r.get("email", ""))}"></label>
 <label>Meno (oslovenie v e-maile)<br><input type="text" name="name" value="{esc(r.get("name", ""))}"></label>
 {extra}
-<label><input type="checkbox" name="enabled"{" checked" if r.get("enabled", True) else ""}> Posielať pripomienky</label>
+{checkbox("enabled", "Posielať upozornenia", r.get("enabled", True))}
 </fieldset>
-<fieldset><legend>Odber</legend>{types}</fieldset>
-<fieldset><legend>Oblasť a zmesový odpad</legend>
-<label>Oblasť<br><select name="zko_area">{options(areas, z.get("area", ""))}</select></label>
-<label>Frekvencia vývozu zmesového odpadu<br><select name="zko_frequency">{options(freqs, z.get("frequency", ""))}</select></label>
-<p class="muted">Oblasť určuje aj tabuľku obce, z ktorej idú ostatné termíny.</p>
-</fieldset>
-<fieldset><legend>Kedy poslať pripomienku</legend>
-<table><tr><th>Predstih</th><th>Čas</th></tr>{rows}</table>
-<p class="muted">Aplikácia beží raz za hodinu, preto čas zadávate po celých hodinách.</p>{by_type}
-</fieldset>
+{modules}
 <button type="submit">Uložiť</button>
 <button type="submit" formaction="/test-mail">Poslať testovací e-mail</button>
 </form>"""
 
 
-def upcoming(raw, r, days=30):
-    """Return HTML with the next dates of one recipient."""
-    cal = calendar(raw)
-    if odpad.recipient_errors(r, cal) or not r.get("types"):
-        return ""
-    cfg = resolved(raw)
-    schedule = odpad.load_schedule(cfg, cal)
+def upcoming_rows(cfg, r, days):
     today = dt.date.today()
     rows = []
-    for wtype in r["types"]:
-        for year in (today.year, today.year + 1):
-            for d, detail in schedule.items(r, wtype, year):
-                if today <= d <= today + dt.timedelta(days=days):
-                    rows.append((d, schedule.source(year), odpad.type_label(cal, r, wtype, detail)))
+    for key, sub in (r.get("subscriptions") or {}).items():
+        if key in MODULES:
+            rows += [(d, MODULES[key].title, label, src)
+                     for d, label, src in MODULES[key].upcoming(cfg, sub, today, days)]
+    return sorted(rows)
+
+
+def upcoming(raw, r, days=30):
+    """Return HTML with the next events of one recipient."""
+    cfg = resolved(raw)
+    if not r.get("subscriptions") or core.recipient_errors(r, cfg):
+        return ""
+    rows = upcoming_rows(cfg, r, days)
     if not rows:
         return f'<h2>Najbližšie termíny</h2><p class="muted">Žiadne termíny v najbližších {days} dňoch.</p>'
-    body = "".join(f"<tr><td>{esc(odpad.fmt_date(d))}</td><td>{esc(label)}</td>"
-                   f"<td class=\"muted\">{esc(src)}</td></tr>" for d, src, label in sorted(rows))
+    body = "".join(f"<tr><td>{esc(core.fmt_date(d))}</td><td>{esc(title)}</td><td>{esc(label)}</td>"
+                   f"<td class=\"muted\">{esc(src)}</td></tr>" for d, title, label, src in rows)
     return f"<h2>Najbližšie termíny ({days} dní)</h2><table>{body}</table>"
 
 
 # ----------------------------------------------------------------- forms ---
 
-def recipient_from_form(form, old, cal, admin_view):
+def recipient_from_form(form, old, cfg, admin_view):
     r = dict(old)
     r["email"] = form.get("email", "").strip()
     r["name"] = form.get("name", "").strip()
@@ -277,30 +210,15 @@ def recipient_from_form(form, old, cal, admin_view):
         r["username"] = form.get("username", "").strip()
         if not r["username"]:
             r.pop("username")
-    r["types"] = [t for t in cal["types"] if f"type_{t}" in form]
-    area, freq = form.get("zko_area", ""), form.get("zko_frequency", "")
-    if area:
-        r["zko"] = {"area": area, "frequency": freq} if freq else {"area": area}
-    else:
-        r.pop("zko", None)
-    rems = []
-    for i in range(MAX_REMINDERS):
-        days, at = form.get(f"rem_days_{i}", ""), form.get(f"rem_at_{i}", "")
-        if days != "" and at:
-            rems.append({"days_before": int(days), "at": at})
-    r["reminders"] = rems
+    subs = dict(old.get("subscriptions") or {})
+    for key, m in enabled_modules(cfg):
+        sub = m.form_parse(form, subs.get(key), cfg, prefix(key))
+        if sub is None:
+            subs.pop(key, None)
+        else:
+            subs[key] = sub
+    r["subscriptions"] = subs
     return r
-
-
-def int_field(form, name, lo, hi, label, errors):
-    try:
-        v = float(form.get(name, ""))
-        if not lo <= v <= hi:
-            raise ValueError
-        return int(v) if v == int(v) else v
-    except ValueError:
-        errors.append(f"{label}: zadajte číslo od {lo} do {hi}")
-        return None
 
 
 def write_secret_file(path, value):
@@ -332,17 +250,16 @@ def view_own(ident, raw, query):
     r = find(raw, username=ident.user)
     note = ""
     if r is None:
-        r = {"email": ident.email, "name": ident.name, "types": [], "enabled": True,
-             "reminders": [{"days_before": 1, "at": "18:00"}]}
+        r = {"email": ident.email, "name": ident.name, "enabled": True, "subscriptions": {}}
         note = '<p class="muted">Zatiaľ nemáte odber. Vyplňte formulár a uložte ho.</p>'
     body = note + recipient_form(ident, raw, r, admin_view=False) + upcoming(raw, r)
     return page(ident, "Moje nastavenia", body, query.get("msg", ""))
 
 
 def save_recipient(ident, form, test_only=False):
-    with ConfigLock():
+    with config_lock():
         raw = read_raw()
-        cal = calendar(raw)
+        cfg = resolved(raw)
         admin_view = ident.admin and form.get("admin_view") == "1"
         rid = form.get("id", "")
         own = find(raw, username=ident.user)
@@ -354,8 +271,8 @@ def save_recipient(ident, form, test_only=False):
             if rid and (own is None or own.get("id") != rid):
                 raise Response("403 Forbidden", "Môžete meniť iba vlastné nastavenia.")
             old = own or {"id": uuid.uuid4().hex[:12], "username": ident.user}
-        r = recipient_from_form(form, old, cal, admin_view)
-        errors = odpad.recipient_errors(r, cal, "Formulár")
+        r = recipient_from_form(form, old, cfg, admin_view)
+        errors = core.recipient_errors(r, cfg, "Formulár")
         if admin_view and r.get("username"):
             other = find(raw, username=r["username"])
             if other and other.get("id") != r.get("id"):
@@ -381,19 +298,11 @@ def send_test_mail(raw, r):
     cfg = resolved(raw)
     if not cfg["smtp"].get("host") or not cfg["smtp"].get("from"):
         raise Response("400 Bad Request", "SMTP ešte nie je nastavené. Požiadajte admina.")
-    cal = calendar(raw)
-    schedule = odpad.load_schedule(cfg, cal)
-    today = dt.date.today()
-    lines = []
-    for wtype in r.get("types", []):
-        for d, detail in schedule.items(r, wtype, today.year) + schedule.items(r, wtype, today.year + 1):
-            if today <= d <= today + dt.timedelta(days=14):
-                lines.append(f"  {odpad.fmt_date(d)}: {odpad.type_label(cal, r, wtype, detail)}")
-    body = ("Toto je testovací e-mail z Odpadového kalendára.\n\n"
-            "Termíny na najbližších 14 dní:\n" + ("\n".join(sorted(lines)) or "  žiadne") +
-            f"\n\nKalendár: {odpad.PAGE_URL}")
+    lines = [f"  {core.fmt_date(d)}: {title} – {label}" for d, title, label, _ in upcoming_rows(cfg, r, 14)]
+    body = (f"Toto je testovací e-mail z aplikácie {APP_TITLE}.\n\n"
+            "Termíny na najbližších 14 dní:\n" + ("\n".join(lines) or "  žiadne"))
     try:
-        odpad.Mailer(cfg).send(r["email"], "Odpadový kalendár – testovací e-mail", body)
+        core.Mailer(cfg).send(r["email"], f"{APP_TITLE} – testovací e-mail", body)
     except Exception as e:
         log.error("test mail to %s failed: %s", r["email"], e)
         raise Response("502 Bad Gateway", f"E-mail sa nepodarilo odoslať: {e}")
@@ -401,12 +310,11 @@ def send_test_mail(raw, r):
 
 def view_users(ident, raw, query):
     require_admin(ident)
-    cal = calendar(raw)
     rows = ""
     for r in sorted(raw["recipients"], key=lambda x: (x.get("username") or "~", x.get("email", ""))):
-        names = ", ".join(cal.get("short_names", {}).get(t, t) for t in r.get("types", []))
+        subs = "; ".join(MODULES[k].summary(s) for k, s in r.get("subscriptions", {}).items() if k in MODULES)
         rows += f"""<tr><td>{esc(r.get("username", "–"))}</td><td>{esc(r.get("email"))}</td>
-<td>{esc(r.get("name", ""))}</td><td>{esc(names)}</td><td>{"áno" if r.get("enabled", True) else "nie"}</td>
+<td>{esc(r.get("name", ""))}</td><td>{esc(subs)}</td><td>{"áno" if r.get("enabled", True) else "nie"}</td>
 <td><a href="/admin/user?id={esc(r["id"])}">Upraviť</a>
 <form class="inline" method="post" action="/admin/users/delete" onsubmit="return confirm('Zmazať {esc(r.get("email"))}?')">
 {hidden("csrf", csrf_token(ident.user))}{hidden("id", r["id"])}<button type="submit">Zmazať</button></form></td></tr>"""
@@ -423,15 +331,14 @@ def view_users(ident, raw, query):
 
 def add_user(ident, form):
     require_admin(ident)
-    with ConfigLock():
+    with config_lock():
         raw = read_raw()
         username = form.get("username", "").strip()
         r = {"id": uuid.uuid4().hex[:12], "email": form.get("email", "").strip(),
-             "name": form.get("name", "").strip(), "enabled": True, "types": [],
-             "reminders": [{"days_before": 1, "at": "18:00"}]}
+             "name": form.get("name", "").strip(), "enabled": True, "subscriptions": {}}
         if username:
             r["username"] = username
-        errors = odpad.recipient_errors(r, calendar(raw), "Nový používateľ")
+        errors = core.recipient_errors(r, resolved(raw), "Nový používateľ")
         if username and find(raw, username=username):
             errors.append(f"Login {username} už existuje.")
         if errors:
@@ -444,7 +351,7 @@ def add_user(ident, form):
 
 def delete_user(ident, form):
     require_admin(ident)
-    with ConfigLock():
+    with config_lock():
         raw = read_raw()
         r = find(raw, rid=form.get("id", ""))
         if r is None:
@@ -469,36 +376,37 @@ def view_user(ident, raw, query):
 
 
 def fmt_ts(v):
-    return esc(v.replace("T", " ")[:16]) if v else "–"
+    return v.replace("T", " ")[:16] if v else "–"
 
 
 def view_settings(ident, raw, query, errors=(), form=None):
     require_admin(ident)
     cfg = resolved(raw)
-    smtp, pc, sh = raw.get("smtp", {}), raw.get("page_check", {}), raw.get("sheets", {})
+    smtp = raw.get("smtp", {})
     has_pw = bool(cfg["smtp"].get("password_file")) and os.path.exists(cfg["smtp"]["password_file"])
     has_kuma = bool((raw.get("kuma") or {}).get("push_url"))
-    state = odpad.load_state(cfg["state_file"])
-    cache = odpad.load_state(cfg["sheets"]["cache_file"])
-    tables = ", ".join(odpad.table_title(calendar(raw), k) for k in sorted(cache.get("tables", {}))) or "–"
+    state = core.load_json_or_empty(cfg["state_file"])
     f = form or {}
 
     def val(name, current):
         return esc(f.get(name, current))
 
+    status = [("Posledný beh", fmt_ts(state.get("last_run"))), ("Používatelia", len(raw["recipients"]))]
+    for k, m in MODULES.items():
+        status += [(f"{m.title}: {label}", text)
+                   for label, text in m.status_rows(cfg, state.get("modules", {}).get(k, {}))]
+    status_html = "".join(f"<tr><td>{esc(a)}</td><td>{esc(b)}</td></tr>" for a, b in status)
+    modules = "".join(
+        f'<fieldset><legend>Modul: {esc(m.title)}</legend>'
+        f'{checkbox(prefix(k) + "enabled", "Modul je zapnutý", cfg["modules"][k].get("enabled", True))}'
+        f'{m.settings_html(cfg["modules"][k], f, prefix(k))}</fieldset>'
+        for k, m in MODULES.items())
     sec = [("starttls", "STARTTLS (port 587)"), ("ssl", "SSL/TLS (port 465)"), ("none", "bez šifrovania")]
     body = f"""
-<h2>Stav</h2><table>
-<tr><td>Posledný beh</td><td>{fmt_ts(state.get("last_run"))}</td></tr>
-<tr><td>Posledná kontrola PDF</td><td>{fmt_ts(state.get("page_checked_at"))}
-  {f"(zlyhania za sebou: {state['page_fail_count']})" if state.get("page_fail_count") else ""}</td></tr>
-<tr><td>Posledné stiahnutie tabuliek</td><td>{fmt_ts(state.get("sheets_checked_at"))}
-  {f"<b>– posledný pokus zlyhal {fmt_ts(state['sheets_failed_at'])}</b>" if state.get("sheets_failed_at") else ""}</td></tr>
-<tr><td>Lokálne tabuľky</td><td>{esc(tables)}</td></tr>
-<tr><td>Používatelia</td><td>{len(raw["recipients"])}</td></tr></table>
+<h2>Stav</h2><table>{status_html}</table>
 <form method="post" action="/admin/settings">{hidden("csrf", csrf_token(ident.user))}
 <fieldset><legend>Admin</legend>
-<label>E-mail admina (chyby, zmeny kalendára)<br><input type="email" name="admin_email" required value="{val("admin_email", raw.get("admin_email", ""))}"></label>
+<label>E-mail admina (chyby, zmeny v zdrojoch)<br><input type="email" name="admin_email" required value="{val("admin_email", raw.get("admin_email", ""))}"></label>
 </fieldset>
 <fieldset><legend>SMTP</legend>
 <label>Server<br><input type="text" name="smtp_host" value="{val("smtp_host", smtp.get("host", ""))}"></label>
@@ -506,18 +414,16 @@ def view_settings(ident, raw, query, errors=(), form=None):
 <label>Šifrovanie<br><select name="smtp_security">{options(sec, f.get("smtp_security", smtp.get("security", "starttls")))}</select></label>
 <label>Používateľ (prázdne = bez prihlásenia)<br><input type="text" name="smtp_username" value="{val("smtp_username", smtp.get("username", ""))}"></label>
 <label>Heslo {"(uložené, prázdne pole = nemeniť)" if has_pw else "(nie je uložené)"}<br><input type="password" name="smtp_password" autocomplete="new-password"></label>
-<label><input type="checkbox" name="smtp_password_clear"> Zmazať uložené heslo</label>
-<label>Odosielateľ (From)<br><input type="text" name="smtp_from" value="{val("smtp_from", smtp.get("from", ""))}" placeholder="Odpadový kalendár &lt;odpad@example.com&gt;"></label>
+{checkbox("smtp_password_clear", "Zmazať uložené heslo", False)}
+<label>Odosielateľ (From)<br><input type="text" name="smtp_from" value="{val("smtp_from", smtp.get("from", ""))}" placeholder="Upozornenia &lt;upozornenia@example.com&gt;"></label>
 </fieldset>
-<fieldset><legend>Kontroly</legend>
-<label>Kontrola PDF každých (hodín)<br><input type="number" name="pdf_interval_hours" min="1" max="168" value="{val("pdf_interval_hours", pc.get("interval_hours", 24))}"></label>
-<label><input type="checkbox" name="sheets_enabled"{" checked" if sh.get("enabled", True) else ""}> Čítať tabuľky Google Sheets</label>
-<label>Stiahnuť tabuľky každých (dní)<br><input type="number" name="sheets_interval_days" min="1" max="60" value="{val("sheets_interval_days", sh.get("interval_days", 7))}"></label>
+<fieldset><legend>Pripomienky</legend>
 <label>Neposielať pripomienku, ktorá mešká viac ako (hodín)<br><input type="number" name="late_limit_hours" min="1" max="48" value="{val("late_limit_hours", raw.get("late_limit_hours", 12))}"></label>
 </fieldset>
+{modules}
 <fieldset><legend>Uptime Kuma</legend>
 <label>Push URL {"(uložená, prázdne pole = nemeniť)" if has_kuma else "(nie je uložená)"}<br><input type="password" name="kuma_push_url" autocomplete="off"></label>
-<label><input type="checkbox" name="kuma_clear"> Zmazať push URL</label>
+{checkbox("kuma_clear", "Zmazať push URL", False)}
 </fieldset>
 <button type="submit">Uložiť</button>
 <button type="submit" formaction="/admin/test-mail" formnovalidate>Poslať testovací e-mail adminovi</button>
@@ -528,23 +434,26 @@ def view_settings(ident, raw, query, errors=(), form=None):
 def save_settings(ident, form):
     require_admin(ident)
     errors = []
-    with ConfigLock():
+    with config_lock():
         raw = read_raw()
         admin_email = form.get("admin_email", "").strip()
-        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", admin_email):
+        if not core.valid_email(admin_email):
             errors.append("E-mail admina nie je platný.")
-        port = int_field(form, "smtp_port", 1, 65535, "Port", errors)
-        pdf_h = int_field(form, "pdf_interval_hours", 1, 168, "Kontrola PDF", errors)
-        sheet_d = int_field(form, "sheets_interval_days", 1, 60, "Tabuľky", errors)
-        late = int_field(form, "late_limit_hours", 1, 48, "Oneskorenie", errors)
+        port = number_field(form, "smtp_port", 1, 65535, "Port", errors)
+        late = number_field(form, "late_limit_hours", 1, 48, "Oneskorenie", errors)
         security = form.get("smtp_security", "starttls")
         if security not in ("starttls", "ssl", "none"):
             errors.append("Neznáme šifrovanie.")
         kuma = form.get("kuma_push_url", "").strip()
         if kuma and not kuma.startswith(("http://", "https://")):
             errors.append("Push URL musí začínať http:// alebo https://.")
+        mods = raw.setdefault("modules", {})
+        for k, m in MODULES.items():
+            settings = mods.setdefault(k, m.default_settings())
+            m.settings_parse(form, settings, prefix(k), errors)
+            settings["enabled"] = prefix(k) + "enabled" in form
         if errors:
-            raise Response("400 Bad Request", view_settings(ident, raw, {}, errors, form))
+            raise Response("400 Bad Request", view_settings(ident, read_raw(), {}, errors, form))
         raw["admin_email"] = admin_email
         smtp = raw.setdefault("smtp", {})
         smtp.update({"host": form.get("smtp_host", "").strip(), "port": port, "security": security,
@@ -557,9 +466,6 @@ def save_settings(ident, form):
             write_secret_file(pw_path, form["smtp_password"])
         elif "smtp_password_clear" in form and os.path.exists(pw_path):
             os.remove(pw_path)
-        raw.setdefault("page_check", {})["interval_hours"] = pdf_h
-        raw["page_check"].pop("hour", None)
-        raw.setdefault("sheets", {}).update({"enabled": "sheets_enabled" in form, "interval_days": sheet_d})
         raw["late_limit_hours"] = late
         if kuma:
             raw.setdefault("kuma", {})["push_url"] = kuma
@@ -575,10 +481,9 @@ def admin_test_mail(ident, form):
     raw = read_raw()
     if not raw.get("admin_email"):
         raise Response("400 Bad Request", "Najprv uložte e-mail admina.")
-    cfg = resolved(raw)
     try:
-        odpad.Mailer(cfg).send(raw["admin_email"], "[odpad-notifier] Testovací e-mail",
-                               "SMTP konfigurácia funguje.")
+        core.Mailer(resolved(raw)).send(raw["admin_email"], f"[{core.APP_NAME}] Testovací e-mail",
+                                        "SMTP konfigurácia funguje.")
     except Exception as e:
         log.error("admin test mail failed: %s", e)
         raise Response("502 Bad Gateway", f"E-mail sa nepodarilo odoslať: {e}")
@@ -650,12 +555,12 @@ class QuietHandler(WSGIRequestHandler):
 
 def main():
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
-                        format="%(asctime)s %(levelname)s %(message)s")
+                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
     host, port = LISTEN.rsplit(":", 1)
     web_secret()  # create the secret before the first request
     httpd = make_server(host, int(port), app, server_class=ThreadingServer, handler_class=QuietHandler)
-    log.info("web UI listens on %s, config %s, admin group %s, user group %s",
-             LISTEN, CONFIG, ADMIN_GROUP, USER_GROUP or "(all)")
+    log.info("web UI listens on %s, config %s, admin group %s, user group %s, modules %s",
+             LISTEN, CONFIG, ADMIN_GROUP, USER_GROUP or "(all)", ", ".join(MODULES))
     httpd.serve_forever()
 
 

@@ -1,9 +1,161 @@
 # client-notification
 
 - Aplikácia posiela klientom upozornenia e-mailom.
-- Každý druh upozornení je samostatný modul.
-- Prvý modul je vývoz odpadu. Ďalšie moduly pribudnú neskôr.
+- Každý druh upozornení je samostatný modul. Prvý modul je vývoz odpadu.
+- Beží v Dockeri a kontajnery bežia iba vtedy, keď majú prácu.
+- Cron alebo systemd timer každú hodinu spustí kontajner `notifier-cron`, ktorý urobí jeden beh a skončí.
+- Web UI (`notifier-web`) spustí Sablier po prihlásení cez Authelia a po 15 minútach bez požiadavky ho zastaví.
+- Používateľ si vo Web UI nastaví e-mail a odber každého modulu.
+- Admin (skupina `admins` v Authelia) nastaví SMTP, nastavenia modulov a spravuje všetkých používateľov.
+- Aplikácia používa iba štandardnú knižnicu Pythonu.
+
+## Moduly
 
 | Modul | Obsah |
 |---|---|
-| [`odpad/`](odpad/README.md) | Pripomienky vývozu odpadu v obci Chorvátsky Grob, Web UI cez Authelia a Sablier. |
+| [`odpad`](notifier/modules/odpad/README.md) | Pripomienky vývozu odpadu v obci Chorvátsky Grob. |
+
+## Súbory
+
+| Súbor | Obsah |
+|---|---|
+| `notifier/__main__.py` | Hodinový beh (`python -m notifier`): zavolá každý zapnutý modul, pošle heartbeat do Kumy. |
+| `notifier/web.py` | Web UI (`python -m notifier.web`). |
+| `notifier/core.py` | Spoločné časti: konfigurácia, stav, zámok, SMTP, Kuma, výpočet času pripomienky, trieda `Module`. |
+| `notifier/ui.py` | HTML pomôcky pre Web UI a formuláre modulov. |
+| `notifier/modules/` | Moduly. `modules/__init__.py` obsahuje zoznam `MODULES`. |
+| `Dockerfile`, `compose.yml` | Image a služby `notifier-web`, `notifier-cron`. |
+| `config.example.json` | Vzor konfigurácie. Web UI vytvorí `config.json` samo. |
+
+Adresár `./data` (`/data` v kontajneri, vlastník UID 10001) obsahuje:
+
+| Súbor | Obsah |
+|---|---|
+| `config.json` | Nastavenia, moduly a používatelia. Zapisuje ho Web UI, číta ho hodinový beh. |
+| `smtp_password` | Heslo SMTP. Web UI ho nikdy nezobrazí. |
+| `state.json` | Čas posledného behu a stav každého modulu v `modules.<modul>`. |
+| `web_secret` | Kľúč pre ochranu formulárov (CSRF). |
+| `<modul>/` | Súbory modulu, napríklad `odpad/sheets_cache.json`. |
+
+## Konfigurácia
+
+| Kľúč | Obsah |
+|---|---|
+| `admin_email`, `smtp`, `kuma`, `logging`, `timezone` | Spoločné nastavenia. |
+| `late_limit_hours` | Pripomienka, ktorá mešká viac hodín (napríklad server nebežal), sa nepošle. |
+| `modules.<modul>` | Nastavenia modulu. `enabled: false` modul vypne. |
+| `recipients[]` | Používatelia: `id`, `username` (login v Authelia), `email`, `name`, `enabled`. |
+| `recipients[].subscriptions.<modul>` | Odber používateľa v module. Bez kľúča používateľ modul neodoberá. |
+
+## Predpoklady na hostiteľovi
+
+- Docker s Compose v2.
+- Traefik v3.6 alebo novší, pripojený na sieť `proxy`, s pluginom Sablier.
+- Sablier ako samostatná služba na sieti `proxy` s Docker providerom (`sablierapp/sablier`, port 10000).
+- Authelia ako forwardAuth middleware v Traefiku.
+- Middleware Authelia posiela hlavičky `Remote-User`, `Remote-Groups`, `Remote-Email`, `Remote-Name`.
+
+Statická konfigurácia Traefiku potrebuje plugin Sablier:
+
+```yaml
+experimental:
+  plugins:
+    sablier:
+      moduleName: "github.com/sablierapp/sablier-traefik-plugin"
+      version: "v1.5.1"
+```
+
+Middleware Authelia potrebuje tieto hlavičky (príklad pre dynamickú konfiguráciu):
+
+```yaml
+http:
+  middlewares:
+    authelia:
+      forwardAuth:
+        address: "http://authelia:9091/api/authz/forward-auth"
+        trustForwardHeader: true
+        authResponseHeaders: ["Remote-User", "Remote-Groups", "Remote-Email", "Remote-Name"]
+```
+
+## Prístup
+
+- Prístup majú členovia skupiny `NOTIFIER_USER_GROUP` a skupiny `NOTIFIER_ADMIN_GROUP` (predvolene `admins`).
+- Správu (Používatelia, Nastavenia) vidia iba členovia skupiny `admins`.
+
+Pravidlo v `access_control` v konfigurácii Authelia:
+
+```yaml
+access_control:
+  rules:
+    - domain: notify.example.com
+      policy: one_factor        # alebo two_factor
+      subject:
+        - "group:notifier"
+        - "group:admins"
+    - domain: notify.example.com
+      policy: deny
+```
+
+- Dajte tieto pravidlá pred širšie pravidlá, napríklad `*.example.com`, lebo Authelia použije prvé zhodné pravidlo.
+- Authelia zamietne iných používateľov skôr, ako Sablier kontajner spustí.
+- Web UI kontroluje skupinu aj samo a iným používateľom vráti 403.
+
+## Inštalácia
+
+1. Skopírujte repozitár na hostiteľa.
+2. V `compose.yml` upravte doménu, sieť `proxy`, middleware Authelia, `sablierUrl` a skupiny.
+3. Vytvorte `data` s vlastníkom 10001: `install -d -o 10001 -g 10001 -m 700 data`.
+4. Zostavte image: `docker compose build`.
+5. Vytvorte kontajner Web UI bez spustenia: `docker compose up --no-start notifier-web`.
+6. Otvorte Web UI ako člen skupiny `admins`.
+7. V časti **Nastavenia** zadajte e-mail admina, SMTP a push URL z Kumy.
+8. Kliknite na **Poslať testovací e-mail adminovi**.
+9. Spustite prvý beh s periodickými úlohami modulov: `docker compose run --rm -T notifier-cron python -m notifier --force odpad.tables --force odpad.page`.
+10. Spúšťajte beh každú hodinu, napríklad z cronu: `5 * * * * cd <adresár> && docker compose run --rm -T notifier-cron`.
+
+- Sablier zastaví `notifier-web` po `sessionDuration` (15 minút) bez požiadavky.
+- Pri ďalšom prihlásení Sablier ukáže stránku „štartuje sa“ a kontajner spustí.
+- Kontajner `notifier-web` nemá zverejnený port, prístup je iba cez Traefik.
+- Po pridaní novej domény spustite `notifier-web` raz ručne, aby Traefik vyžiadal certifikát.
+
+## Príkazy v kontajneri
+
+| Príkaz | Účinok |
+|---|---|
+| `docker compose run --rm -T notifier-cron` | Jeden bežný beh. |
+| `... notifier-cron python -m notifier --list jan@example.com` | Termíny príjemcu zo všetkých modulov. |
+| `... notifier-cron python -m notifier --dry-run --now 2026-12-10T18:05` | Simulácia bez odoslania. |
+| `... notifier-cron python -m notifier --module odpad` | Beh iba jedného modulu. |
+| `... notifier-cron python -m notifier --force odpad.page` | Periodická úloha modulu hneď. |
+| `... notifier-cron python -m notifier --test-mail` | Testovací e-mail adminovi. |
+
+## Uptime Kuma
+
+- Vytvorte monitor typu **Push** a vložte jeho URL vo Web UI → Nastavenia.
+- Nastavte interval 3600 s a retry aspoň 1, lebo beh je raz za hodinu.
+- Beh pošle jeden heartbeat so stavom všetkých modulov.
+- Beh pošle `status=down`, keď niektorý modul zlyhá alebo zlyhá SMTP.
+- Bez nastaveného e-mailu admina sa beh nespustí a Kuma nedostane heartbeat.
+
+## Logy
+
+- Docker zapíše logy kontajnerov do json-file. Centrálny zber logov ich môže zobrať odtiaľ.
+- Každý modul píše do loggera `notifier.<modul>`.
+
+## Nový modul
+
+1. Vytvorte balík `notifier/modules/<modul>/` s triedou `Module` (podtrieda `notifier.core.Module`).
+2. Nastavte `key` a `title` a prepíšte metódy, ktoré modul potrebuje.
+3. Pridajte modul do `MODULES` v `notifier/modules/__init__.py`.
+
+| Metóda | Účel |
+|---|---|
+| `default_settings`, `resolve_settings` | Predvolené nastavenia a cesty k súborom modulu. |
+| `subscription_errors` | Kontrola odberu používateľa. |
+| `run(ctx)` | Práca jedného behu. Vráti `(ok, poznámky)`. `ctx` má nastavenia, stav, mailer, čas a odberateľov. |
+| `upcoming` | Najbližšie udalosti odberu pre Web UI, `--list` a testovací e-mail. |
+| `form_html`, `form_parse` | Formulár odberu vo Web UI. |
+| `settings_html`, `settings_parse`, `status_rows` | Nastavenia a stav modulu na stránke admina. |
+
+- `core.due_reminder` vypočíta, ktorá pripomienka je teraz na rade.
+- `ui.reminder_rows` a `ui.parse_reminders` dajú modulu rovnakú tabuľku pripomienok.
