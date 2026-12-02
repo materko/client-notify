@@ -1,4 +1,4 @@
-# client-notification
+# client-notify
 
 - Aplikácia posiela klientom upozornenia e-mailom.
 - Každý druh upozornení je samostatný modul. Prvý modul je vývoz odpadu.
@@ -87,12 +87,12 @@ Pravidlo v `access_control` v konfigurácii Authelia:
 ```yaml
 access_control:
   rules:
-    - domain: notify.example.com
+    - domain: client-notify.example.com
       policy: one_factor        # alebo two_factor
       subject:
-        - "group:notifier"
+        - "group:client-notify"
         - "group:admins"
-    - domain: notify.example.com
+    - domain: client-notify.example.com
       policy: deny
 ```
 

@@ -1,13 +1,13 @@
-# client-notification – Docker Compose.
+# client-notify – Docker Compose.
 # - notifier-web je Web UI. Sablier ho spusti po prihlaseni cez Authelia a zastavi po 15 min bez poziadavky.
 # - notifier-web nema restart. Vytvorte ho prikazom "docker compose up --no-start notifier-web".
 # - notifier-cron urobi jeden beh a skonci. Spustajte ho kazdu hodinu: "docker compose run --rm -T notifier-cron".
-# - Upravte domenu notify.example.com, siet proxy, middleware authelia@file, sablierUrl a skupiny podla svojho Traefiku a Authelie.
+# - Upravte domenu client-notify.example.com, siet proxy, middleware authelia@file, sablierUrl a skupiny podla svojho Traefiku a Authelie.
 
 services:
   notifier-web:
     build: .
-    image: client-notification:local
+    image: client-notify:local
     container_name: notifier-web
     command: ["python", "-m", "notifier.web"]
     restart: "no"
@@ -24,29 +24,29 @@ services:
       - ./data:/data
     environment:
       NOTIFIER_ADMIN_GROUP: admins
-      NOTIFIER_USER_GROUP: notifier
+      NOTIFIER_USER_GROUP: client-notify
     labels:
       - sablier.enable=true
-      - sablier.group=notifier
+      - sablier.group=client-notify
       - traefik.enable=true
       - traefik.docker.network=proxy
       - traefik.docker.allownonrunning=true
       - traefik.http.services.service-notifier.loadbalancer.server.port=8080
       - traefik.http.routers.notifier-sso.entrypoints=websecure
-      - traefik.http.routers.notifier-sso.rule=Host(`notify.example.com`)
+      - traefik.http.routers.notifier-sso.rule=Host(`client-notify.example.com`)
       - traefik.http.routers.notifier-sso.priority=1000
       - traefik.http.routers.notifier-sso.service=service-notifier
       - traefik.http.routers.notifier-sso.tls.certresolver=acmeresolver
       # Authelia prva: Sablier spusti kontajner az po uspesnom prihlaseni.
       - traefik.http.routers.notifier-sso.middlewares=authelia@file,notifier-sablier
       - traefik.http.middlewares.notifier-sablier.plugin.sablier.sablierUrl=http://sablier:10000
-      - traefik.http.middlewares.notifier-sablier.plugin.sablier.group=notifier
+      - traefik.http.middlewares.notifier-sablier.plugin.sablier.group=client-notify
       - traefik.http.middlewares.notifier-sablier.plugin.sablier.sessionDuration=15m
       - traefik.http.middlewares.notifier-sablier.plugin.sablier.dynamic.displayName=Upozornenia
       - traefik.http.middlewares.notifier-sablier.plugin.sablier.dynamic.refreshFrequency=2s
 
   notifier-cron:
-    image: client-notification:local
+    image: client-notify:local
     profiles: ["cron"]
     networks: [default]
     volumes:

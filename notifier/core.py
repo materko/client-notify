@@ -27,7 +27,7 @@ except ImportError:  # Windows: no lock, local tests only
 
 log = logging.getLogger("notifier")
 
-APP_NAME = "client-notification"
+APP_NAME = "client-notify"
 USER_AGENT = f"{APP_NAME}/2.0 (+e-mail reminders)"
 EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 WEEKDAYS = ["pondelok", "utorok", "streda", "štvrtok", "piatok", "sobota", "nedeľa"]

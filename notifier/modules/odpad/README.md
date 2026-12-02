@@ -50,6 +50,6 @@
 
 ## Zmena PDF
 
-1. Modul pošle e-mail `[client-notification] Odpad: zmena odpadového kalendára`.
+1. Modul pošle e-mail `[client-notify] Odpad: zmena odpadového kalendára`.
 2. Prepíšte termíny do `calendar_data.json` podľa farieb v PDF.
 3. Zostavte image znova: `docker compose build`.
