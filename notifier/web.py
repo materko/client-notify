@@ -226,7 +226,7 @@ Kalendár sa obnovuje sám podľa aplikácie: Google raz za 8 až 24 hodín, Out
 Apple podľa nastavenia účtu. Odkaz nikomu neposielajte, kto ho má, vidí vaše termíny.</p>
 <form method="post" action="/calendar/new" onsubmit="return confirm('Starý odkaz prestane fungovať. Pokračovať?')">
 {hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}{hidden("admin_view", "1" if admin_view else "")}
-<button type="submit">Vytvoriť nový odkaz</button></form>
+<button type="submit" class="secondary">Vytvoriť nový odkaz</button></form>
 </fieldset>"""
 
 
@@ -258,37 +258,107 @@ def trusted(environ):
 # ------------------------------------------------------------------ html ---
 
 CSS = """
-body{font-family:system-ui,sans-serif;max-width:900px;margin:0 auto;padding:1rem;color:#222}
-nav{display:flex;gap:1rem;align-items:center;border-bottom:1px solid #ccc;padding-bottom:.5rem;margin-bottom:1rem}
-nav .who{margin-left:auto;color:#666;font-size:.9rem}
-fieldset{border:1px solid #ddd;border-radius:6px;margin:0 0 1rem;padding:.8rem}
-legend{font-weight:600}
-h3{font-size:1rem;margin:.8rem 0 .3rem}
-label{display:block;margin:.3rem 0}
-input[type=text],input[type=email],input[type=number],input[type=password],select{padding:.3rem;min-width:16rem}
+:root{color-scheme:light dark;--bg:#f4f6f5;--card:#fff;--text:#1c2421;--muted:#637069;--line:#e2e7e4;
+--brand:#166534;--brand-2:#15803d;--brand-soft:#e7f4ec;--danger:#b91c1c;--danger-soft:#fdecec;--ok-soft:#e7f4ec;
+--input:#fff;--shadow:0 1px 2px rgba(16,24,20,.06),0 4px 16px rgba(16,24,20,.06);--r:14px}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1412;--card:#171e1b;--text:#e6ece9;--muted:#9aa8a1;--line:#2a3430;
+--brand:#4ade80;--brand-2:#86efac;--brand-soft:#173322;--danger:#f87171;--danger-soft:#3a1717;--ok-soft:#173322;
+--input:#111715;--shadow:0 1px 2px rgba(0,0,0,.4)}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+a{color:var(--brand)}
+.top{position:sticky;top:0;z-index:10;background:var(--card);border-bottom:1px solid var(--line);box-shadow:var(--shadow)}
+.top-in{max-width:1040px;margin:0 auto;padding:.6rem clamp(.8rem,3vw,1.5rem);display:flex;align-items:center;gap:.4rem 1rem;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:.5rem;font-weight:700;font-size:1.05rem;color:var(--text);text-decoration:none}
+.brand i{display:grid;place-items:center;width:2rem;height:2rem;border-radius:9px;background:var(--brand);color:var(--card);font-style:normal}
+.nav{display:flex;gap:.3rem;overflow-x:auto;scrollbar-width:none}
+.nav a{padding:.45rem .8rem;border-radius:999px;color:var(--muted);text-decoration:none;white-space:nowrap;font-weight:500}
+.nav a:hover{background:var(--bg);color:var(--text)}
+.nav a.on{background:var(--brand-soft);color:var(--brand)}
+.who{margin-left:auto;color:var(--muted);font-size:.88rem;white-space:nowrap}
+.who b{display:inline-block;padding:.15rem .5rem;margin-left:.3rem;border-radius:999px;background:var(--brand-soft);color:var(--brand);font-size:.75rem}
+main{max-width:1040px;margin:0 auto;padding:clamp(1rem,3vw,2rem) clamp(.8rem,3vw,1.5rem) 5rem}
+h1{font-size:clamp(1.4rem,3.5vw,1.9rem);line-height:1.2;margin:.2rem 0 1.2rem}
+h2{font-size:1.2rem;margin:2rem 0 .8rem}
+h3{font-size:.95rem;margin:1.2rem 0 .4rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+fieldset{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);margin:0 0 1rem;padding:1rem clamp(1rem,3vw,1.5rem) 1.2rem;min-width:0}
+legend{float:left;width:100%;padding:0 0 .4rem;margin:0 0 .6rem;font-weight:700;font-size:1.1rem;border-bottom:1px solid var(--line)}
+legend+*{clear:both}
+fieldset fieldset{box-shadow:none;background:var(--bg);margin-top:1rem}
+fieldset fieldset legend{font-size:1rem}
+label{display:flex;flex-direction:column;gap:.3rem;margin:.6rem 0;font-weight:500;max-width:34rem}
+label br{display:none}
+label:has(>input[type=checkbox]){flex-direction:row;align-items:center;gap:.6rem;font-weight:400;min-height:44px;margin:.1rem 0;cursor:pointer}
+input[type=checkbox]{width:1.25rem;height:1.25rem;accent-color:var(--brand);flex:none;margin:0}
+input:not([type=checkbox]):not([type=hidden]),select{width:100%;min-height:44px;padding:.55rem .75rem;font:inherit;color:var(--text);
+background:var(--input);border:1px solid var(--line);border-radius:10px}
+input:focus-visible,select:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid color-mix(in srgb,var(--brand) 45%,transparent);outline-offset:2px}
+input[readonly]{background:var(--bg);font-family:ui-monospace,Consolas,monospace;font-size:.85rem}
+.table-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow)}
 table{border-collapse:collapse;width:100%}
-td,th{border-bottom:1px solid #eee;padding:.35rem;text-align:left;vertical-align:top}
-button{padding:.4rem .9rem;margin:.2rem .3rem .2rem 0;cursor:pointer}
-.msg{background:#e7f6e7;border:1px solid #9c9;padding:.5rem;border-radius:4px}
-.err{background:#fbeaea;border:1px solid #d99;padding:.5rem;border-radius:4px}
-.muted{color:#777;font-size:.9rem}
+td,th{padding:.7rem .9rem;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+tr:last-child>td{border-bottom:0}
+th{font-size:.8rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;font-weight:600}
+table.rem{max-width:34rem;margin:.3rem 0}
+table.rem td,table.rem th{padding:.3rem .5rem .3rem 0;border:0}
+.kv td:first-child{color:var(--muted);width:40%}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:.55rem 1.1rem;border-radius:10px;
+border:1px solid var(--brand);background:var(--brand);color:var(--card);font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
+button:hover,.btn:hover{background:var(--brand-2);border-color:var(--brand-2)}
+button.secondary,.btn.secondary{background:transparent;color:var(--brand)}
+button.secondary:hover,.btn.secondary:hover{background:var(--brand-soft)}
+button.danger{background:transparent;color:var(--danger);border-color:var(--danger)}
+button.danger:hover{background:var(--danger-soft)}
+.actions{display:flex;flex-wrap:wrap;gap:.6rem;margin:1.2rem 0}
+.row-actions{display:flex;gap:.4rem;flex-wrap:wrap}
+.row-actions .btn,.row-actions button{min-height:36px;padding:.3rem .8rem;font-size:.9rem}
+.msg,.err{border-radius:12px;padding:.8rem 1rem;margin:0 0 1rem;border:1px solid}
+.msg{background:var(--ok-soft);border-color:color-mix(in srgb,var(--brand) 35%,transparent)}
+.err{background:var(--danger-soft);border-color:color-mix(in srgb,var(--danger) 35%,transparent)}
+.err ul{margin:.3rem 0 0;padding-left:1.2rem}
+.muted{color:var(--muted);font-size:.9rem}
 .inline{display:inline}
+@media (max-width:640px){
+.who{order:2;margin-left:auto}.nav{order:3;width:100%}
+.actions{position:sticky;bottom:0;margin:1rem -.8rem 0;padding:.7rem .8rem calc(.7rem + env(safe-area-inset-bottom));
+background:var(--card);border-top:1px solid var(--line);box-shadow:0 -4px 16px rgba(0,0,0,.08)}
+.actions button,.actions .btn{flex:1 1 9rem;padding:.5rem .7rem}
+table.list thead,table.list tr.head{display:none}
+table.list tr{display:block;padding:.6rem .9rem;border-bottom:1px solid var(--line)}
+table.list tr:last-child{border-bottom:0}
+table.list td{display:flex;gap:1rem;justify-content:space-between;padding:.25rem 0;border:0;text-align:right}
+table.list td::before{content:attr(data-label);color:var(--muted);text-align:left;font-size:.85rem}
+table.list td[data-label=""]::before{content:none}
+.kv td:first-child{width:auto}
+}
 """
 
 
-def page(ident, title, body, msg="", errors=()):
-    nav = '<a href="/">Moje nastavenia</a>'
+def nav_links(ident, title):
+    """Return the navigation links. The link of the current page is marked."""
+    links = [("/", "Moje nastavenia", not title.startswith(("Používatel", "Upraviť", "Nastavenia")))]
     if ident.admin:
-        nav += ' <a href="/admin/users">Používatelia</a> <a href="/admin/settings">Nastavenia</a>'
-    notes = f'<p class="msg">{esc(msg)}</p>' if msg else ""
+        links += [("/admin/users", "Používatelia", title.startswith(("Používatel", "Upraviť"))),
+                  ("/admin/settings", "Nastavenia", title == "Nastavenia")]
+    mark = ' class="on" aria-current="page"'
+    return "".join(f'<a href="{href}"{mark if on else ""}>{esc(text)}</a>' for href, text, on in links)
+
+
+def page(ident, title, body, msg="", errors=()):
+    notes = f'<p class="msg" role="status">{esc(msg)}</p>' if msg else ""
     if errors:
-        notes += '<div class="err"><b>Chyby:</b><ul>' + "".join(
+        notes += '<div class="err" role="alert"><b>Chyby:</b><ul>' + "".join(
             f"<li>{esc(e)}</li>" for e in errors) + "</ul></div>"
+    admin = " <b>admin</b>" if ident.admin else ""
     return f"""<!doctype html><html lang="sk"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#166534">
 <title>{esc(title)} – {APP_TITLE}</title><style>{CSS}</style></head><body>
-<nav><b>{APP_TITLE}</b> {nav}<span class="who">{esc(ident.user)}{' (admin)' if ident.admin else ''}</span></nav>
-<h1>{esc(title)}</h1>{notes}{body}</body></html>"""
+<header class="top"><div class="top-in"><a class="brand" href="/"><i aria-hidden="true">✓</i>{APP_TITLE}</a>
+<nav class="nav" aria-label="Hlavná navigácia">{nav_links(ident, title)}</nav>
+<span class="who">{esc(ident.user)}{admin}</span></div></header>
+<main><h1>{esc(title)}</h1>{notes}{body}</main></body></html>"""
 
 
 def recipient_form(ident, raw, r, admin_view):
@@ -317,8 +387,8 @@ def recipient_form(ident, raw, r, admin_view):
 {checkbox("enabled", "Posielať upozornenia", r.get("enabled", True))}
 </fieldset>
 {modules}
-<button type="submit">Uložiť</button>
-<button type="submit" formaction="/test-mail">Poslať testovací e-mail</button>
+<div class="actions"><button type="submit">Uložiť</button>
+<button type="submit" class="secondary" formaction="/test-mail">Poslať testovací e-mail</button></div>
 </form>"""
 
 
@@ -342,9 +412,11 @@ def upcoming(raw, r, days=30):
     rows = upcoming_rows(cfg, r, days)
     if not rows:
         return f'<h2>Najbližšie termíny</h2><p class="muted">Žiadne termíny v najbližších {days} dňoch.</p>'
-    body = "".join(f"<tr><td>{esc(core.fmt_date(d))}</td><td>{esc(title)}</td><td>{esc(label)}</td>"
-                   f"<td class=\"muted\">{esc(src)}</td></tr>" for d, title, label, src in rows)
-    return f"<h2>Najbližšie termíny ({days} dní)</h2><table>{body}</table>"
+    body = "".join(f'<tr><td data-label="Dátum">{esc(core.fmt_date(d))}</td><td data-label="Modul">{esc(title)}</td>'
+                   f'<td data-label="Termín">{esc(label)}</td><td data-label="Zdroj" class="muted">{esc(src)}</td></tr>'
+                   for d, title, label, src in rows)
+    return (f'<h2>Najbližšie termíny ({days} dní)</h2><div class="table-wrap"><table class="list">'
+            f'<tr class="head"><th>Dátum</th><th>Modul</th><th>Termín</th><th>Zdroj</th></tr>{body}</table></div>')
 
 
 # ----------------------------------------------------------------- forms ---
@@ -495,19 +567,19 @@ def view_users(ident, raw, query):
         subs = "; ".join(MODULES[k].summary(s) for k, s in r.get("subscriptions", {}).items() if k in MODULES)
         if not any((r.get("allowed") or {}).values()):
             subs = (subs + " " if subs else "") + "(bez povolení)"
-        rows += f"""<tr><td>{esc(r.get("username", "–"))}</td><td>{esc(r.get("email"))}</td>
-<td>{esc(r.get("name", ""))}</td><td>{esc(subs)}</td><td>{"áno" if r.get("enabled", True) else "nie"}</td>
-<td><a href="/admin/user?id={esc(r["id"])}">Upraviť</a>
+        rows += f"""<tr><td data-label="Login">{esc(r.get("username", "–"))}</td><td data-label="E-mail">{esc(r.get("email"))}</td>
+<td data-label="Meno">{esc(r.get("name", ""))}</td><td data-label="Odber">{esc(subs)}</td><td data-label="Aktívny">{"áno" if r.get("enabled", True) else "nie"}</td>
+<td data-label=""><div class="row-actions"><a class="btn secondary" href="/admin/user?id={esc(r["id"])}">Upraviť</a>
 <form class="inline" method="post" action="/admin/users/delete" onsubmit="return confirm('Zmazať {esc(r.get("email"))}?')">
-{hidden("csrf", csrf_token(ident.user))}{hidden("id", r["id"])}<button type="submit">Zmazať</button></form></td></tr>"""
-    body = f"""<table><tr><th>Login</th><th>E-mail</th><th>Meno</th><th>Odber</th><th>Aktívny</th><th></th></tr>
-{rows or '<tr><td colspan="6" class="muted">Žiadni používatelia.</td></tr>'}</table>
+{hidden("csrf", csrf_token(ident.user))}{hidden("id", r["id"])}<button type="submit" class="danger">Zmazať</button></form></div></td></tr>"""
+    body = f"""<div class="table-wrap"><table class="list"><tr class="head"><th>Login</th><th>E-mail</th><th>Meno</th><th>Odber</th><th>Aktívny</th><th></th></tr>
+{rows or '<tr><td colspan="6" class="muted">Žiadni používatelia.</td></tr>'}</table></div>
 <h2>Pridať používateľa</h2>
-<form method="post" action="/admin/users/add">{hidden("csrf", csrf_token(ident.user))}
+<form method="post" action="/admin/users/add"><fieldset><legend>Nový používateľ</legend>{hidden("csrf", csrf_token(ident.user))}
 <label>Login v Authelia (nepovinné)<br><input type="text" name="username"></label>
 <label>E-mail<br><input type="email" name="email" required></label>
 <label>Meno<br><input type="text" name="name"></label>
-<button type="submit">Pridať</button></form>"""
+</fieldset><div class="actions"><button type="submit">Pridať</button></div></form>"""
     return page(ident, "Používatelia", body, query.get("msg", ""))
 
 
@@ -586,7 +658,7 @@ def view_settings(ident, raw, query, errors=(), form=None):
         for k, m in MODULES.items())
     sec = [("starttls", "STARTTLS (port 587)"), ("ssl", "SSL/TLS (port 465)"), ("none", "bez šifrovania")]
     body = f"""
-<h2>Stav</h2><table>{status_html}</table>
+<h2>Stav</h2><div class="table-wrap"><table class="kv">{status_html}</table></div>
 <form method="post" action="/admin/settings">{hidden("csrf", csrf_token(ident.user))}
 <fieldset><legend>Admin</legend>
 <label>E-mail admina (chyby, zmeny v zdrojoch)<br><input type="email" name="admin_email" required value="{val("admin_email", raw.get("admin_email", ""))}"></label>
@@ -606,8 +678,8 @@ def view_settings(ident, raw, query, errors=(), form=None):
 <label>Push URL {"(uložená, prázdne pole = nemeniť)" if has_kuma else "(nie je uložená)"}<br><input type="password" name="kuma_push_url" autocomplete="off"></label>
 {checkbox("kuma_clear", "Zmazať push URL", False)}
 </fieldset>
-<button type="submit">Uložiť</button>
-<button type="submit" formaction="/admin/test-mail" formnovalidate>Poslať testovací e-mail adminovi</button>
+<div class="actions"><button type="submit">Uložiť</button>
+<button type="submit" class="secondary" formaction="/admin/test-mail" formnovalidate>Poslať testovací e-mail adminovi</button></div>
 </form>"""
     return page(ident, "Nastavenia", body, query.get("msg", ""), errors)
 

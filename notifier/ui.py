@@ -40,7 +40,7 @@ def reminder_rows(prefix, rems):
             hours.insert(0, at)
         rows += (f'<tr><td><select name="{prefix}rem_days_{i}">{options(day_pairs, days)}</select></td>'
                  f'<td><select name="{prefix}rem_at_{i}">{options([(h, h) for h in hours], at)}</select></td></tr>')
-    return (f"<table><tr><th>Predstih</th><th>Čas</th></tr>{rows}</table>"
+    return (f'<table class="rem"><tr><th>Predstih</th><th>Čas</th></tr>{rows}</table>'
             '<p class="muted">Aplikácia beží raz za hodinu, preto čas zadávate po celých hodinách.</p>')
 
 

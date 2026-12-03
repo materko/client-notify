@@ -192,6 +192,61 @@ class PageAndFormHtmlTests(WebTestCase):
         html = self.web.page(ident, "Title", "<p>body</p>")
         self.assertNotIn("Používatelia", html)
 
+    def test_page_is_responsive_and_has_dark_mode(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "eva", "HTTP_REMOTE_GROUPS": ""})
+        html = self.web.page(ident, "Title", "<p>body</p>")
+        self.assertIn('name="viewport"', html)
+        self.assertIn("prefers-color-scheme:dark", html)
+        self.assertIn("@media (max-width:640px)", html)
+        self.assertIn("<main>", html)
+
+    def test_page_marks_admin_badge_and_alert_roles(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
+        html = self.web.page(ident, "Title", "", msg="ok", errors=["bad"])
+        self.assertIn("<b>admin</b>", html)
+        self.assertIn('role="status"', html)
+        self.assertIn('role="alert"', html)
+
+    def test_recipient_form_has_action_bar_with_secondary_test_button(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "eva", "HTTP_REMOTE_GROUPS": ""})
+        html = self.web.recipient_form(ident, self.web.read_raw(), {"email": "a@b.cd"}, admin_view=False)
+        self.assertIn('<div class="actions">', html)
+        self.assertIn('class="secondary" formaction="/test-mail"', html)
+
+    def test_users_table_has_labels_for_mobile_cards(self):
+        self.write_raw_config({"recipients": [{"id": "u1", "email": "a@b.cd", "subscriptions": {}}]})
+        status, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertIn('<table class="list">', body)
+        self.assertIn('data-label="E-mail"', body)
+        self.assertIn('class="danger"', body)
+
+
+class NavLinksTests(WebTestCase):
+    def ident(self, admin):
+        return self.web.Identity({"HTTP_REMOTE_USER": "x", "HTTP_REMOTE_GROUPS": "admins" if admin else ""})
+
+    def test_user_gets_only_own_settings_marked(self):
+        html = self.web.nav_links(self.ident(False), "Moje nastavenia")
+        self.assertEqual(html, '<a href="/" class="on" aria-current="page">Moje nastavenia</a>')
+
+    def test_admin_users_page_marks_users_link(self):
+        html = self.web.nav_links(self.ident(True), "Upraviť používateľa a@b.cd")
+        self.assertIn('<a href="/admin/users" class="on" aria-current="page">Používatelia</a>', html)
+        self.assertIn('<a href="/">Moje nastavenia</a>', html)
+        self.assertIn('<a href="/admin/settings">Nastavenia</a>', html)
+
+    def test_admin_settings_page_marks_settings_link(self):
+        html = self.web.nav_links(self.ident(True), "Nastavenia")
+        self.assertIn('<a href="/admin/settings" class="on" aria-current="page">Nastavenia</a>', html)
+        self.assertEqual(html.count('class="on"'), 1)
+
+    def test_error_page_marks_own_settings(self):
+        html = self.web.nav_links(self.ident(True), "Chyba")
+        self.assertIn('<a href="/" class="on" aria-current="page">', html)
+
+
+class PageAndFormHtmlMoreTests(WebTestCase):
     def test_recipient_form_admin_view_has_username_field(self):
         ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
         raw = self.web.read_raw()
