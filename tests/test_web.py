@@ -462,6 +462,24 @@ class AdminSettingsTests(WebTestCase):
         self.assertEqual(status, "400 Bad Request")
         self.assertIn("Push URL", body)
 
+    def test_save_settings_stores_web_url(self):
+        status, _, _ = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
+            "admin_email": "admin@example.com", "smtp_port": "587", "smtp_security": "starttls",
+            "m_odpad_pdf_interval_hours": "5", "m_odpad_sheets_interval_days": "5",
+            "web_url": " https://cn.example.com/ "})
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(self.read_raw_config()["web_url"], "https://cn.example.com/")
+        _, _, body = self.call("GET", "/admin/settings", user="morky", groups="admins")
+        self.assertIn('name="web_url" value="https://cn.example.com/"', body)
+
+    def test_save_settings_bad_web_url_rejected(self):
+        status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
+            "admin_email": "admin@example.com", "smtp_port": "587", "smtp_security": "starttls",
+            "m_odpad_pdf_interval_hours": "5", "m_odpad_sheets_interval_days": "5",
+            "web_url": "cn.example.com"})
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("Adresa Web UI", body)
+
     def test_save_settings_clears_password(self):
         pw_path = os.path.join(self.tmp.name, "smtp_password")
         os.makedirs(self.tmp.name, exist_ok=True)

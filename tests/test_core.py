@@ -391,6 +391,35 @@ class MailerTests(unittest.TestCase):
         smtp.login.assert_called_once_with("user", "pw")
         smtp.send_message.assert_called_once()
 
+    def test_send_with_html_is_multipart_alternative(self):
+        cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid", "port": 25, "security": "none"}}
+        m = core.Mailer(cfg)
+        smtp = mock.MagicMock()
+        smtp.__enter__.return_value = smtp
+        with mock.patch("notifier.core.smtplib.SMTP", return_value=smtp):
+            m.send("to@b.cd", "subj", "plain body", html="<p>html body</p>")
+        msg = smtp.send_message.call_args[0][0]
+        self.assertEqual(msg.get_content_type(), "multipart/alternative")
+        parts = list(msg.iter_parts())
+        self.assertEqual([p.get_content_type() for p in parts], ["text/plain", "text/html"])
+        self.assertIn("plain body", parts[0].get_content())
+        self.assertIn("<p>html body</p>", parts[1].get_content())
+
+    def test_send_without_html_is_text_only(self):
+        cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid", "port": 25, "security": "none"}}
+        m = core.Mailer(cfg)
+        smtp = mock.MagicMock()
+        smtp.__enter__.return_value = smtp
+        with mock.patch("notifier.core.smtplib.SMTP", return_value=smtp):
+            m.send("to@b.cd", "subj", "plain body")
+        self.assertEqual(smtp.send_message.call_args[0][0].get_content_type(), "text/plain")
+
+    def test_send_dry_run_mentions_html_part(self):
+        m = core.Mailer({"smtp": {"from": "a@b.cd"}}, dry_run=True)
+        with mock.patch("builtins.print") as p:
+            m.send("to@b.cd", "subj", "body", html="<p>12345</p>")
+        self.assertIn("[HTML časť: 12 znakov]", p.call_args[0][0])
+
     def test_send_ssl_security_skips_starttls(self):
         cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid", "port": 465, "security": "ssl"}}
         m = core.Mailer(cfg)
@@ -425,6 +454,15 @@ class RunContextTests(unittest.TestCase):
         self.assertEqual(ctx.admin_email, "admin@example.com")
         self.assertEqual(len(ctx.subscribers), 1)
         self.assertEqual(ctx.today, ctx.now.date())
+        self.assertEqual(ctx.web_url, "")
+
+    def test_init_reads_web_url(self):
+        raw = base_raw_config()
+        raw["web_url"] = " https://cn.example.com/ "
+        cfg = core.resolve_config(raw, tempfile.gettempdir())
+        ctx = core.RunContext(cfg, "odpad", {}, mailer=mock.Mock(), now=dt.datetime.now(TZ),
+                              force=set(), dry_run=False)
+        self.assertEqual(ctx.web_url, "https://cn.example.com/")
 
     def test_admin_mail_prefixes_subject(self):
         mailer = mock.Mock()

@@ -366,8 +366,16 @@ def due_reminders(ctx, cal, schedule):
                         "key": key, "date": d, "type": wtype, "recipient": r,
                         "label": type_label(cal, sub, wtype, detail),
                         "short": cal.get("short_names", {}).get(wtype, wtype),
+                        "area": area_name(cal, sub),
+                        "collection_at": collection_time(sub).strftime("%H:%M"),
                     })
     return result
+
+
+def area_name(cal, sub):
+    """Return the name of the area of a subscription, or "" without an area."""
+    area = (sub.get("zko") or {}).get("area")
+    return cal["zko"]["areas"][area]["name"] if area in cal["zko"]["areas"] else ""
 
 
 def reminder_message(items, today):
@@ -393,6 +401,97 @@ def reminder_message(items, today):
         lines += ["Nádoby vyložte večer pred vývozom.", ""]
     lines.append(f"Kalendár: {PAGE_URL}")
     return subject, "\n".join(lines)
+
+
+# colour of the bar in the HTML mail: the colour of the bin where there is one
+TYPE_COLORS = {"zko": "#111827", "plast": "#facc15", "papier": "#2563eb", "papier_1100l": "#2563eb",
+               "bio": "#92400e", "ku": "#ea580c", "seko": "#6b7280", "akcie": "#7c3aed"}
+HTML_GREEN = "#166534"
+
+
+def html_card(item):
+    """Return one table row of the HTML mail with the coloured bar, the short name and the label."""
+    color = TYPE_COLORS.get(item["type"], "#6b7280")
+    return (
+        '<tr><td style="padding:6px 0;"><table role="presentation" width="100%" cellpadding="0" '
+        'cellspacing="0" style="border:1px solid #e5e7eb;border-radius:10px;"><tr>'
+        f'<td width="10" style="background:{color};border-radius:10px 0 0 10px;">&nbsp;</td>'
+        '<td style="padding:14px 16px;">'
+        f'<div style="font-size:17px;font-weight:700;">{esc(item["short"])}</div>'
+        f'<div style="font-size:14px;color:#4b5563;margin-top:2px;">{esc(item["label"])}</div>'
+        '</td></tr></table></td></tr>')
+
+
+def html_day_title(d, today):
+    """Return e.g. "Zajtra, piatok 11. 12." for the heading of the HTML mail."""
+    return f"{when_words(d, today).capitalize()}, {core.WEEKDAYS[d.weekday()]} {d.day}. {d.month}."
+
+
+def reminder_html(items, today, web_url=""):
+    """Return the HTML version of the reminder mail. The text version comes from reminder_message()."""
+    items = sorted(items, key=lambda x: (x["date"], x["type"]))
+    dates = sorted({i["date"] for i in items})
+    collection = [i for i in items if i["type"] in COLLECTION_TYPES]
+    area = next((i["area"] for i in items if i.get("area")), "")
+    name = items[0]["recipient"].get("name")
+    single = len(dates) == 1
+    title = html_day_title(dates[0], today) if single else "Pripomienka vývozu odpadu"
+    kicker = "Vývoz odpadu" + (f" · {area}" if area else "")
+    if single and collection:
+        intro = f"{when_words(dates[0], today)} sa vyváža tento odpad:"
+        preheader = f"{when_words(dates[0], today).capitalize()} sa vyváža: " + \
+            ", ".join(i["short"] for i in items) + "."
+    else:
+        intro = "pripomíname:"
+        preheader = "Pripomienka: " + ", ".join(i["short"] for i in items) + "."
+
+    rows = []
+    for d in dates:
+        if not single:
+            rows.append('<tr><td style="padding:14px 0 2px;font-size:15px;font-weight:700;">'
+                        f'{esc(fmt_date(d))} ({esc(when_words(d, today))})</td></tr>')
+        rows += [html_card(i) for i in items if i["date"] == d]
+
+    hint = ""
+    if collection:
+        first = collection[0]
+        hint = (
+            '<tr><td style="padding:12px 28px 4px;"><table role="presentation" width="100%" '
+            'cellpadding="0" cellspacing="0" style="background:#f0fdf4;border-radius:10px;"><tr>'
+            '<td style="padding:14px 16px;font-size:15px;line-height:1.5;color:#14532d;">'
+            '<strong>Nádoby vyložte večer pred vývozom.</strong> '
+            f'Vývoz začína {esc(when_words(first["date"], today))} o {esc(first["collection_at"])}.'
+            '</td></tr></table></td></tr>')
+
+    settings = (f'<a href="{esc(web_url)}" style="color:{HTML_GREEN};">nastaveniach odberu</a>'
+                if web_url else "nastaveniach odberu")
+    greeting = f"Dobrý deň{', ' + esc(name) if name else ''},"
+    return f"""<!DOCTYPE html>
+<html lang="sk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>{esc(title)}</title></head>
+<body style="margin:0;padding:0;background:#f1f5f4;">
+<div style="display:none;max-height:0;overflow:hidden;">{esc(preheader)}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f1f5f4;">
+<tr><td align="center" style="padding:24px 12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:14px;overflow:hidden;font-family:Segoe UI,Helvetica,Arial,sans-serif;color:#1f2937;">
+<tr><td style="background:{HTML_GREEN};padding:22px 28px;">
+<div style="font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:#bbf7d0;">{esc(kicker)}</div>
+<div style="font-size:26px;font-weight:700;color:#ffffff;margin-top:6px;">{esc(title)}</div>
+</td></tr>
+<tr><td style="padding:24px 28px 8px;font-size:16px;line-height:1.5;">{greeting}<br>{esc(intro)}</td></tr>
+<tr><td style="padding:8px 28px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+{"".join(rows)}
+</table></td></tr>
+{hint}
+<tr><td align="center" style="padding:22px 28px 26px;">
+<a href="{esc(PAGE_URL)}" style="display:inline-block;background:{HTML_GREEN};color:#ffffff;text-decoration:none;font-size:15px;font-weight:600;padding:12px 22px;border-radius:8px;">Odpadový kalendár obce</a>
+</td></tr>
+<tr><td style="padding:16px 28px 22px;border-top:1px solid #e5e7eb;font-size:12px;line-height:1.6;color:#6b7280;">
+Túto pripomienku posiela {esc(core.APP_NAME)} podľa vášho odberu.<br>
+Druhy odpadu, čas pripomienky a čas vývozu zmeníte v {settings}.
+</td></tr>
+</table></td></tr></table>
+</body></html>"""
 
 
 # ------------------------------------------------------------ page check ---
@@ -651,8 +750,9 @@ class Module(core.Module):
         send_errors = ctx.state.setdefault("send_errors", {})
         for email, items in due_reminders(ctx, cal, schedule).items():
             subject, body = reminder_message(items, ctx.today)
+            html = reminder_html(items, ctx.today, ctx.web_url)
             try:
-                ctx.mailer.send(email, subject, body)
+                ctx.mailer.send(email, subject, body, html=html)
                 for i in items:
                     ctx.state["sent"][i["key"]] = ctx.now.isoformat(timespec="seconds")
                     send_errors.pop(i["key"], None)

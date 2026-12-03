@@ -23,6 +23,9 @@
 - Pripomienka ide pri každom behu po svojom čase, kým nepríde čas vývozu, napríklad aj po zlyhaní SMTP.
 - Od času vývozu sa pripomienka nepošle. Admin dostane e-mail so zoznamom zmeškaných pripomienok, príjemcom a chybou.
 - Formulár neuloží pripomienku v deň vývozu s časom od času vývozu a povie, ktorý čas treba zmeniť.
+- Pripomienka ide ako HTML e-mail s textovou verziou (`multipart/alternative`).
+- HTML verzia má kartu pre každý druh odpadu s farbou nádoby, pokyn s časom vývozu a odkaz na kalendár obce.
+- Pätička odkazuje na nastavenia odberu, keď admin vyplní `web_url`.
 - `--force odpad.tables` stiahne tabuľky hneď, `--force odpad.page` skontroluje PDF hneď.
 
 ## Druhy odpadu

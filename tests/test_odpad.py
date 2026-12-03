@@ -58,12 +58,14 @@ class FakeMailer:
 
     def __init__(self):
         self.sent = []
+        self.html = []  # HTML part of each sent mail (None for text-only mail)
         self.fail = False
 
-    def send(self, to, subject, body):
+    def send(self, to, subject, body, html=None):
         if self.fail:
             raise OSError("SMTP 421 service not available")
         self.sent.append((to, subject, body))
+        self.html.append(html)
 
 
 def make_ctx(cfg, state, now, mailer, force=(), dry_run=False):
@@ -486,6 +488,102 @@ class ReminderMessageTests(unittest.TestCase):
         subject, body = odpad.reminder_message(items, dt.date(2026, 12, 9))
         self.assertIn("Pripomienka", subject)
         self.assertNotIn("Nádoby vyložte", body)
+
+
+def html_item(date, wtype="plast", short="Plast", label="PKV – plasty", name="Ján",
+              area="Čierna Voda", collection_at="05:00"):
+    return {"date": date, "type": wtype, "short": short, "label": label,
+            "recipient": {"email": "a@b.cd", "name": name}, "area": area,
+            "collection_at": collection_at}
+
+
+class AreaNameTests(unittest.TestCase):
+    def setUp(self):
+        self.cal = core.load_json(MIN_CAL_FILE)
+
+    def test_known_area_returns_its_name(self):
+        area = next(iter(self.cal["zko"]["areas"]))
+        self.assertEqual(odpad.area_name(self.cal, {"zko": {"area": area}}),
+                         self.cal["zko"]["areas"][area]["name"])
+
+    def test_no_or_unknown_area_returns_empty(self):
+        self.assertEqual(odpad.area_name(self.cal, {}), "")
+        self.assertEqual(odpad.area_name(self.cal, {"zko": {"area": "nope"}}), "")
+
+
+class HtmlCardTests(unittest.TestCase):
+    def test_card_has_bin_colour_short_name_and_label(self):
+        row = odpad.html_card(html_item(dt.date(2026, 12, 11)))
+        self.assertIn(odpad.TYPE_COLORS["plast"], row)
+        self.assertIn(">Plast<", row)
+        self.assertIn("PKV – plasty", row)
+
+    def test_unknown_type_gets_grey_and_text_is_escaped(self):
+        row = odpad.html_card(html_item(dt.date(2026, 12, 11), wtype="x", short="<b>", label="a&b"))
+        self.assertIn("#6b7280", row)
+        self.assertIn("&lt;b&gt;", row)
+        self.assertIn("a&amp;b", row)
+
+
+class HtmlDayTitleTests(unittest.TestCase):
+    def test_tomorrow(self):
+        self.assertEqual(odpad.html_day_title(dt.date(2026, 12, 11), dt.date(2026, 12, 10)),
+                         "Zajtra, piatok 11. 12.")
+
+    def test_today(self):
+        self.assertEqual(odpad.html_day_title(dt.date(2026, 12, 11), dt.date(2026, 12, 11)),
+                         "Dnes, piatok 11. 12.")
+
+
+class ReminderHtmlTests(unittest.TestCase):
+    TODAY = dt.date(2026, 12, 10)
+
+    def test_single_collection_day(self):
+        items = [html_item(dt.date(2026, 12, 11)),
+                 html_item(dt.date(2026, 12, 11), wtype="zko", short="Zmesový odpad", label="ZKO")]
+        out = odpad.reminder_html(items, self.TODAY, "https://cn.example.com/")
+        self.assertTrue(out.startswith("<!DOCTYPE html>"))
+        self.assertIn("Zajtra, piatok 11. 12.", out)
+        self.assertIn("Vývoz odpadu · Čierna Voda", out)
+        self.assertIn("Dobrý deň, Ján,", out)
+        self.assertIn("zajtra sa vyváža tento odpad:", out)
+        self.assertIn("Zajtra sa vyváža: Plast, Zmesový odpad.", out)  # preheader
+        self.assertIn("Vývoz začína zajtra o 05:00.", out)
+        self.assertIn('href="https://cn.example.com/"', out)
+        self.assertIn(odpad.PAGE_URL, out)
+        self.assertLess(out.index(">Plast<"), out.index(">Zmesový odpad<"))  # plast sorts before zko
+
+    def test_collection_time_of_subscription_is_used(self):
+        out = odpad.reminder_html([html_item(dt.date(2026, 12, 11), collection_at="06:30")],
+                                  self.TODAY)
+        self.assertIn("o 06:30.", out)
+
+    def test_without_web_url_there_is_no_settings_link(self):
+        out = odpad.reminder_html([html_item(dt.date(2026, 12, 11))], self.TODAY, "")
+        self.assertIn("v nastaveniach odberu.", out)
+        self.assertNotIn('href="https://cn.', out)
+
+    def test_multiple_dates_have_a_heading_each(self):
+        items = [html_item(dt.date(2026, 12, 11)),
+                 html_item(dt.date(2026, 12, 14), wtype="bio", short="BIO", label="BIO")]
+        out = odpad.reminder_html(items, self.TODAY)
+        self.assertIn("Pripomienka vývozu odpadu", out)
+        self.assertIn("piatok 11.12.2026 (zajtra)", out)
+        self.assertIn("pondelok 14.12.2026 (o 4 dní)", out)
+        self.assertIn("pripomíname:", out)
+
+    def test_event_only_has_no_bin_hint_and_no_area(self):
+        out = odpad.reminder_html([html_item(dt.date(2026, 12, 11), wtype="akcie", short="Akcia",
+                                             label="Akcia: textil", area="")], self.TODAY)
+        self.assertNotIn("Nádoby vyložte", out)
+        self.assertIn(">Vývoz odpadu<", out)
+        self.assertIn("Pripomienka: Akcia.", out)
+
+    def test_name_is_escaped_and_missing_name_is_plain_greeting(self):
+        out = odpad.reminder_html([html_item(dt.date(2026, 12, 11), name="<i>x</i>")], self.TODAY)
+        self.assertIn("Dobrý deň, &lt;i&gt;x&lt;/i&gt;,", out)
+        out = odpad.reminder_html([html_item(dt.date(2026, 12, 11), name="")], self.TODAY)
+        self.assertIn("Dobrý deň,<br>", out)
 
 
 class DueRemindersTests(unittest.TestCase):
@@ -1024,6 +1122,9 @@ class ModuleRunIntegrationTests(unittest.TestCase):
         self.assertIn("1 reminder mail(s)", notes)
         self.assertEqual(len(mailer.sent), 1)
         self.assertEqual(mailer.sent[0][0], "jan@example.com")
+        # the reminder goes out as text and HTML
+        self.assertTrue(mailer.html[0].startswith("<!DOCTYPE html>"))
+        self.assertIn("Nádoby vyložte večer pred vývozom.", mailer.html[0])
 
     def test_run_reports_send_error_as_not_ok(self):
         cfg = self._cfg()

@@ -103,6 +103,7 @@ def default_config():
     return {
         "timezone": "Europe/Bratislava",
         "admin_email": "",
+        "web_url": "",
         "smtp": {"host": "", "port": 587, "security": "starttls", "username": "",
                  "password_file": "smtp_password", "from": ""},
         "kuma": {"push_url": ""},
@@ -286,15 +287,19 @@ class Mailer:
                 return f.read().strip()
         return self.cfg.get("password", "")
 
-    def send(self, to, subject, body):
+    def send(self, to, subject, body, html=None):
+        """Send a text mail. With html the mail is multipart/alternative: text first, then HTML."""
         msg = EmailMessage()
         msg["From"] = self.cfg["from"]
         msg["To"] = to
         msg["Subject"] = subject
         msg["Message-ID"] = make_msgid(domain=self.cfg["from"].split("@")[-1].strip(">"))
         msg.set_content(body)
+        if html:
+            msg.add_alternative(html, subtype="html")
         if self.dry_run:
-            print(f"----- DRY RUN mail to {to}\nSubject: {subject}\n\n{body}\n-----")
+            extra = f"\n[HTML časť: {len(html)} znakov]" if html else ""
+            print(f"----- DRY RUN mail to {to}\nSubject: {subject}\n\n{body}{extra}\n-----")
             return
         host, port = self.cfg["host"], int(self.cfg.get("port", 587))
         security = self.cfg.get("security", "starttls")
@@ -327,6 +332,7 @@ class RunContext:
         self.force = force  # set of words from --force <module>.<word>
         self.dry_run = dry_run
         self.admin_email = cfg["admin_email"]
+        self.web_url = (cfg.get("web_url") or "").strip()  # link to the Web UI in the mails, may be empty
         self.subscribers = subscribers(cfg, key)
 
     def admin_mail(self, subject, body):

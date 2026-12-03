@@ -42,6 +42,7 @@ Adresár `./data` (`/data` v kontajneri, vlastník UID 10001) obsahuje:
 | Kľúč | Obsah |
 |---|---|
 | `admin_email`, `smtp`, `kuma`, `logging`, `timezone` | Spoločné nastavenia. |
+| `web_url` | Adresa Web UI pre odkaz na nastavenia odberu v e-mailoch. Prázdna hodnota = e-mail bez odkazu. |
 | `modules.<modul>` | Nastavenia modulu. `enabled: false` modul vypne. |
 | `recipients[]` | Používatelia: `id`, `username` (login v Authelia), `email`, `name`, `enabled`. |
 | `recipients[].subscriptions.<modul>` | Odber používateľa v module. Bez kľúča používateľ modul neodoberá. |

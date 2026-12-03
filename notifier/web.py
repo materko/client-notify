@@ -407,6 +407,7 @@ def view_settings(ident, raw, query, errors=(), form=None):
 <form method="post" action="/admin/settings">{hidden("csrf", csrf_token(ident.user))}
 <fieldset><legend>Admin</legend>
 <label>E-mail admina (chyby, zmeny v zdrojoch)<br><input type="email" name="admin_email" required value="{val("admin_email", raw.get("admin_email", ""))}"></label>
+<label>Adresa Web UI (odkaz na nastavenia odberu v e-mailoch, prázdne = bez odkazu)<br><input type="url" name="web_url" value="{val("web_url", raw.get("web_url", ""))}" placeholder="https://client-notify.example.com/"></label>
 </fieldset>
 <fieldset><legend>SMTP</legend>
 <label>Server<br><input type="text" name="smtp_host" value="{val("smtp_host", smtp.get("host", ""))}"></label>
@@ -440,6 +441,9 @@ def save_settings(ident, form):
         security = form.get("smtp_security", "starttls")
         if security not in ("starttls", "ssl", "none"):
             errors.append("Neznáme šifrovanie.")
+        web_url = form.get("web_url", "").strip()
+        if web_url and not web_url.startswith(("http://", "https://")):
+            errors.append("Adresa Web UI musí začínať http:// alebo https://.")
         kuma = form.get("kuma_push_url", "").strip()
         if kuma and not kuma.startswith(("http://", "https://")):
             errors.append("Push URL musí začínať http:// alebo https://.")
@@ -451,6 +455,7 @@ def save_settings(ident, form):
         if errors:
             raise Response("400 Bad Request", view_settings(ident, read_raw(), {}, errors, form))
         raw["admin_email"] = admin_email
+        raw["web_url"] = web_url
         smtp = raw.setdefault("smtp", {})
         smtp.update({"host": form.get("smtp_host", "").strip(), "port": port, "security": security,
                      "username": form.get("smtp_username", "").strip(),
