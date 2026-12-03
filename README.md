@@ -208,7 +208,8 @@ access_control:
 
 ## Uptime Kuma
 
-- Vytvorte monitor typu **Push** a vložte jeho URL vo Web UI → Nastavenia.
+- Vytvorte monitor typu **Push** a vložte jeho URL do `config.json` → `kuma.push_url`.
+- Web UI toto pole nemá. Bez URL beh heartbeat neposiela.
 - Nastavte interval 3600 s a retry aspoň 1, lebo beh je raz za hodinu.
 - Beh pošle jeden heartbeat so stavom všetkých modulov.
 - Beh pošle `status=down`, keď niektorý modul zlyhá alebo zlyhá SMTP.

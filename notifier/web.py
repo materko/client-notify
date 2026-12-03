@@ -1026,7 +1026,6 @@ def view_settings(ident, raw, query, errors=(), form=None):
     cfg = resolved(raw)
     smtp = raw.get("smtp", {})
     has_pw = bool(cfg["smtp"].get("password_file")) and os.path.exists(cfg["smtp"]["password_file"])
-    has_kuma = bool((raw.get("kuma") or {}).get("push_url"))
     has_ntfy_token = os.path.exists(cfg["ntfy"]["token_file"])
     state = core.load_json_or_empty(cfg["state_file"])
     f = form or {}
@@ -1058,10 +1057,6 @@ def view_settings(ident, raw, query, errors=(), form=None):
 {checkbox("smtp_password_clear", "Zmazať uložené heslo", False)}
 <label>Odosielateľ (From)<br><input type="text" name="smtp_from" value="{val("smtp_from", smtp.get("from", ""))}" placeholder="Upozornenia &lt;upozornenia@example.com&gt;"></label>
 </fieldset>"""
-    kuma_html = f"""<fieldset><legend>Uptime Kuma</legend>
-<label>Push URL {"(uložená, prázdne pole = nemeniť)" if has_kuma else "(nie je uložená)"}<br><input type="password" name="kuma_push_url" autocomplete="off"></label>
-{checkbox("kuma_clear", "Zmazať push URL", False)}
-</fieldset>"""
     ntfy_html = f"""<fieldset><legend>Mobil (ntfy)</legend>
 <label>Server ntfy (predvolený {core.NTFY_SERVER})<br><input type="url" name="ntfy_server" value="{val("ntfy_server", (raw.get("ntfy") or {}).get("server") or core.NTFY_SERVER)}"></label>
 <label>Prístupový token {"(uložený, prázdne pole = nemeniť)" if has_ntfy_token else "(nie je uložený, verejný server ho nepotrebuje)"}<br><input type="password" name="ntfy_token" autocomplete="off"></label>
@@ -1070,8 +1065,7 @@ def view_settings(ident, raw, query, errors=(), form=None):
 </fieldset>"""
     items = [("stav", "Stav", f'<div class="table-wrap"><table class="kv">{status_html}</table></div>', ""),
              ("vseobecne", "Všeobecné", general, ""), ("smtp", "SMTP", smtp_html, "ok" if smtp.get("host") else "off"),
-             ("moduly", "Moduly", modules, ""), ("mobil", "Mobil", ntfy_html, ""),
-             ("monitoring", "Monitoring", kuma_html, "ok" if has_kuma else "off")]
+             ("moduly", "Moduly", modules, ""), ("mobil", "Mobil", ntfy_html, "")]
     active = f.get("tab_settings") or query.get("tab")
     body = f"""<form method="post" action="/admin/settings" data-guard>{hidden("csrf", csrf_token(ident.user))}
 {tabs("settings", items, active)}
@@ -1099,9 +1093,6 @@ def save_settings(ident, form):
         ntfy_server = (form.get("ntfy_server", "").strip() or core.NTFY_SERVER).rstrip("/")
         if not ntfy_server.startswith(("http://", "https://")):
             errors.append("Server ntfy musí začínať http:// alebo https://.")
-        kuma = form.get("kuma_push_url", "").strip()
-        if kuma and not kuma.startswith(("http://", "https://")):
-            errors.append("Push URL musí začínať http:// alebo https://.")
         mods = raw.setdefault("modules", {})
         for k, m in MODULES.items():
             settings = mods.setdefault(k, m.default_settings())
@@ -1131,10 +1122,6 @@ def save_settings(ident, form):
             write_secret_file(token_path, form["ntfy_token"])
         elif "ntfy_token_clear" in form and os.path.exists(token_path):
             os.remove(token_path)
-        if kuma:
-            raw.setdefault("kuma", {})["push_url"] = kuma
-        elif "kuma_clear" in form:
-            raw.setdefault("kuma", {})["push_url"] = ""
         write_raw(raw)
     log.info("settings saved by=%s", ident.user)
     sync_invites_later(raw, raw["recipients"])

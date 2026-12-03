@@ -1201,13 +1201,23 @@ class AdminSettingsTests(WebTestCase):
         self.assertEqual(status, "400 Bad Request")
         self.assertIn("E-mail admina", body)
 
-    def test_save_settings_bad_kuma_url_rejected(self):
+    def test_save_settings_ignores_kuma_fields_and_keeps_the_push_url_of_the_config(self):
+        raw = self.web.read_raw()
+        raw["kuma"] = {"push_url": "https://kuma.invalid/push/abc"}
+        self.write_raw_config(raw)
         status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
             "admin_email": "admin@example.com", "smtp_port": "587", "smtp_security": "starttls",
-            "m_odpad_pdf_interval_hours": "5", "m_odpad_sheets_interval_days": "5",
-            "kuma_push_url": "not-a-url"})
-        self.assertEqual(status, "400 Bad Request")
-        self.assertIn("Push URL", body)
+            "m_odpad_enabled": "on", **{f"m_odpad_{o}_{k}": v for o in ("chorvatsky_grob", "zohor")
+                                        for k, v in (("pdf_interval_hours", "24"), ("sheets_interval_days", "7"))},
+            "kuma_push_url": "not-a-url", "kuma_clear": "on"})
+        self.assertEqual(status, "303 See Other", body)
+        self.assertEqual(self.web.read_raw()["kuma"]["push_url"], "https://kuma.invalid/push/abc")
+
+    def test_settings_page_has_no_monitoring_tab(self):
+        _, _, body = self.call("GET", "/admin/settings", user="morky", groups="admins")
+        self.assertNotIn('id="tab_settings_monitoring"', body)
+        self.assertNotIn("kuma_push_url", body)
+        self.assertNotIn("Uptime Kuma", body)
 
     def test_save_settings_stores_web_url(self):
         status, _, _ = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
@@ -1794,18 +1804,18 @@ class SettingsTabsTests(WebTestCase):
     def test_settings_page_has_tabs_and_opens_the_tab_from_the_query(self):
         status, _, body = self.call("GET", "/admin/settings", user="morky", groups="admins", query="tab=smtp")
         self.assertEqual(status, "200 OK")
-        for key in ("stav", "vseobecne", "smtp", "moduly", "monitoring"):
+        for key in ("stav", "vseobecne", "smtp", "moduly", "mobil"):
             self.assertIn(f'id="tab_settings_{key}"', body)
         self.assertIn('id="tab_settings_smtp" value="smtp" checked', body)
         self.assertIn('<form method="post" action="/admin/settings" data-guard>', body)
 
     def test_settings_save_returns_to_the_same_tab(self):
         status, loc, body = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
-            "admin_email": "admin@example.com", "smtp_port": "587", "tab_settings": "monitoring",
+            "admin_email": "admin@example.com", "smtp_port": "587", "tab_settings": "mobil",
             "m_odpad_enabled": "on", **{f"m_odpad_{o}_{k}": v for o in ("chorvatsky_grob", "zohor")
                                         for k, v in (("pdf_interval_hours", "24"), ("sheets_interval_days", "7"))}})
         self.assertEqual(status, "303 See Other", body)
-        self.assertTrue(loc.startswith("/admin/settings?tab=monitoring&msg="), loc)
+        self.assertTrue(loc.startswith("/admin/settings?tab=mobil&msg="), loc)
 
 
 class DropUnallowedTests(WebTestCase):
