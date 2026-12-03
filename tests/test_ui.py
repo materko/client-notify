@@ -155,3 +155,69 @@ class TabsTests(unittest.TestCase):
         self.assertEqual(set(ui.BADGES), {"ok", "off", "err"})
         for sign, text in ui.BADGES.values():
             self.assertTrue(sign and text)
+
+
+class MailPTests(unittest.TestCase):
+    def test_escapes_the_text(self):
+        self.assertEqual(ui.mail_p("<b>hi</b>"), '<p style="margin:0 0 14px;">&lt;b&gt;hi&lt;/b&gt;</p>')
+
+    def test_appends_the_extra_style(self):
+        self.assertEqual(ui.mail_p("hi", "color:red;"), '<p style="margin:0 0 14px;color:red;">hi</p>')
+
+
+class MailNoteTests(unittest.TestCase):
+    def test_wraps_the_inner_html_unescaped_in_a_green_box(self):
+        html = ui.mail_note("<strong>Note</strong>")
+        self.assertIn("<strong>Note</strong>", html)
+        self.assertIn("background:#f0fdf4", html)
+        self.assertIn("color:#14532d", html)
+
+
+class MailHtmlTests(unittest.TestCase):
+    def test_title_and_body_are_included(self):
+        html = ui.mail_html("Title", "<p>Body</p>")
+        self.assertIn("<title>Title</title>", html)
+        self.assertIn(">Title<", html)
+        self.assertIn("<p>Body</p>", html)
+
+    def test_title_is_escaped(self):
+        html = ui.mail_html("<b>T</b>", "<p>B</p>")
+        self.assertIn("<title>&lt;b&gt;T&lt;/b&gt;</title>", html)
+        self.assertIn(">&lt;b&gt;T&lt;/b&gt;<", html)
+        self.assertNotIn("<title><b>T</b></title>", html)
+
+    def test_preheader_is_escaped_and_hidden(self):
+        html = ui.mail_html("Title", "<p>B</p>", preheader="<x>pre</x>")
+        self.assertIn('style="display:none;max-height:0;overflow:hidden;">&lt;x&gt;pre&lt;/x&gt;</div>', html)
+
+    def test_kicker_included_when_given_and_escaped(self):
+        html = ui.mail_html("Title", "<p>B</p>", kicker="<i>Kick</i>")
+        self.assertIn("&lt;i&gt;Kick&lt;/i&gt;", html)
+        self.assertIn("text-transform:uppercase", html)
+
+    def test_kicker_left_out_when_empty(self):
+        html = ui.mail_html("Title", "<p>B</p>")
+        self.assertNotIn("text-transform:uppercase", html)
+
+    def test_footer_included_when_given_and_escaped(self):
+        html = ui.mail_html("Title", "<p>B</p>", footer="Foo & bar")
+        self.assertIn("Foo &amp; bar", html)
+        self.assertIn("border-top:1px solid #e5e7eb", html)
+
+    def test_footer_left_out_when_empty(self):
+        html = ui.mail_html("Title", "<p>B</p>")
+        self.assertNotIn("border-top:1px solid #e5e7eb", html)
+
+    def test_button_included_with_label_and_escaped_url(self):
+        html = ui.mail_html("Title", "<p>B</p>", button=("Click me", "https://x.example/a?b=1&c=2"))
+        self.assertIn('href="https://x.example/a?b=1&amp;c=2"', html)
+        self.assertIn(">Click me<", html)
+
+    def test_button_left_out_when_url_is_empty(self):
+        html = ui.mail_html("Title", "<p>B</p>", button=("Click me", ""))
+        self.assertNotIn("Click me", html)
+        self.assertNotIn("<a href=", html)
+
+    def test_button_left_out_when_none(self):
+        html = ui.mail_html("Title", "<p>B</p>", button=None)
+        self.assertNotIn("<a href=", html)

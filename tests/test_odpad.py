@@ -990,6 +990,37 @@ class DescribeChangeTests(unittest.TestCase):
         self.assertIn("a", joined)
 
 
+class ChangeHtmlTests(unittest.TestCase):
+    def test_item_text_becomes_a_list_entry_with_the_label_and_the_unquoted_file_name(self):
+        changes = ["  + nový súbor:    https://x.sk/files/Harmonogram%202027.pdf"]
+        html = odpad.change_html("Zohor", "https://x.sk/kalendar", changes)
+        self.assertIn("<li", html)
+        self.assertIn("nový súbor", html)
+        self.assertIn('href="https://x.sk/files/Harmonogram%202027.pdf"', html)
+        self.assertIn("Harmonogram 2027.pdf", html)  # % escapes are unquoted in the link text
+
+    def test_label_strips_the_leading_marker(self):
+        changes = ["  - odstránený:    https://x.sk/a.pdf"]
+        html = odpad.change_html("Zohor", "https://x.sk/kalendar", changes)
+        self.assertIn(">odstránený:", html)
+        self.assertNotIn("-odstránený", html)
+
+    def test_no_items_means_no_list(self):
+        html = odpad.change_html("Zohor", "https://x.sk/kalendar", [])
+        self.assertNotIn("<ul", html)
+        self.assertNotIn("<li", html)
+
+    def test_button_links_to_the_calendar_url(self):
+        html = odpad.change_html("Zohor", "https://x.sk/kalendar", [])
+        self.assertIn('href="https://x.sk/kalendar"', html)
+        self.assertIn(">Odpadový kalendár obce<", html)
+
+    def test_escapes_the_obec_title(self):
+        html = odpad.change_html("<b>Zohor</b>", "https://x.sk/kalendar", [])
+        self.assertIn("&lt;b&gt;Zohor&lt;/b&gt;", html)
+        self.assertNotIn("<b>Zohor</b>", html)
+
+
 class CheckPageTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1036,6 +1067,19 @@ class CheckPageTests(unittest.TestCase):
         self.assertTrue(ok)
         recipients = {m[0] for m in ctx.mailer.sent}
         self.assertEqual(recipients, {"admin@example.com", "jan@example.com"})
+
+    def test_sends_html_to_the_user_but_the_admin_mail_stays_text(self):
+        cfg = make_cfg(self.tmp.name)
+        add_recipient(cfg, "jan@example.com", {"types": ["bio"]})
+        ctx = make_ctx(cfg, {}, dt.datetime(2026, 12, 1, tzinfo=TZ), FakeMailer())
+        with mock.patch("notifier.modules.odpad.core.http_get", side_effect=fake_http_get(b"v1")):
+            odpad.check_page(ctx, force=True)
+        with mock.patch("notifier.modules.odpad.core.http_get", side_effect=fake_http_get(b"v2")):
+            odpad.check_page(ctx, force=True)
+        by_to = dict(zip((m[0] for m in ctx.mailer.sent), ctx.mailer.html))
+        self.assertIsNone(by_to["admin@example.com"])
+        self.assertIsNotNone(by_to["jan@example.com"])
+        self.assertIn("Odpadový kalendár obce", by_to["jan@example.com"])
 
     def test_calendar_only_subscriber_gets_no_change_mail(self):
         """check_page() mails only ctx.email_subscribers, not calendar-only subscribers."""

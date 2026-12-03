@@ -614,6 +614,78 @@ class PushGuideTests(WebTestCase):
         self.assertIn("Dobrý deň, Ján,", body)
 
 
+class PushGuideHtmlTests(WebTestCase):
+    def _cfg_and_r(self, server=None, name=""):
+        raw = self.web.read_raw()
+        if server:
+            raw["ntfy"] = {"server": server}
+        cfg = self.web.resolved(raw)
+        r = {"id": "x1", "email": "jan@example.com", "name": name, "push_topic": "cn-secret123"}
+        return cfg, r
+
+    def test_contains_topic_apps_and_secret_note(self):
+        cfg, r = self._cfg_and_r()
+        html = self.web.push_guide_html(cfg, r)
+        self.assertIn("cn-secret123", html)
+        for _, u in self.web.NTFY_APPS:
+            self.assertIn(u, html)
+        self.assertIn("Téma je tajná.", html)
+
+    def test_button_links_to_the_server_and_the_topic(self):
+        cfg, r = self._cfg_and_r()
+        html = self.web.push_guide_html(cfg, r)
+        self.assertIn(f'href="{core.NTFY_SERVER}/cn-secret123"', html)
+        self.assertIn(">Otvoriť tému v mobile<", html)
+
+    def test_default_server_note_says_no_change_needed(self):
+        cfg, r = self._cfg_and_r()
+        html = self.web.push_guide_html(cfg, r)
+        self.assertIn("Server ostáva predvolený, netreba ho meniť.", html)
+
+    def test_non_default_server_note_asks_to_change_the_server(self):
+        cfg, r = self._cfg_and_r(server="https://ntfy.example.com")
+        html = self.web.push_guide_html(cfg, r)
+        self.assertNotIn("Server ostáva predvolený", html)
+        self.assertIn("Use another server", html)
+        self.assertIn("https://ntfy.example.com", html)
+        self.assertIn('href="https://ntfy.example.com/cn-secret123"', html)
+
+    def test_escapes_the_name(self):
+        cfg, r = self._cfg_and_r(name="<b>Ján</b>")
+        html = self.web.push_guide_html(cfg, r)
+        self.assertIn("&lt;b&gt;Ján&lt;/b&gt;", html)
+        self.assertNotIn("<b>Ján</b>", html)
+
+
+class TestMailHtmlTests(WebTestCase):
+    def test_without_rows_shows_the_empty_message(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        html = self.web.test_mail_html(cfg, {"name": ""}, [])
+        self.assertIn("Na najbližších 14 dní nemáte žiadny termín.", html)
+
+    def test_with_rows_lists_the_date_and_the_label(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        rows = [(dt.date(2026, 12, 10), "Vývoz odpadu", "Bio", "tabuľka")]
+        html = self.web.test_mail_html(cfg, {"name": ""}, rows)
+        self.assertNotIn("nemáte žiadny termín", html)
+        self.assertIn(core.fmt_date(dt.date(2026, 12, 10)), html)
+        self.assertIn("Bio", html)
+        self.assertIn("Vývoz odpadu", html)
+
+    def test_button_uses_the_configured_web_url(self):
+        raw = self.web.read_raw()
+        raw["web_url"] = "https://cn.example.com/"
+        cfg = self.web.resolved(raw)
+        html = self.web.test_mail_html(cfg, {"name": ""}, [])
+        self.assertIn('href="https://cn.example.com/"', html)
+        self.assertIn(">Otvoriť nastavenia<", html)
+
+    def test_button_left_out_without_a_web_url(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        html = self.web.test_mail_html(cfg, {"name": ""}, [])
+        self.assertNotIn(">Otvoriť nastavenia<", html)
+
+
 class PushHtmlTests(WebTestCase):
     def test_empty_without_the_push_channel(self):
         ident = self.web.Identity({"HTTP_REMOTE_USER": "jan"})
@@ -785,6 +857,13 @@ class PushActionRouteTests(WebTestCase):
         self.assertEqual(status, "303 See Other")
         self.assertEqual(self.sent[0][0], "eva@example.com")
         self.assertTrue(loc.startswith("/?tab=mobil"), loc)
+
+    def test_own_record_guide_mail_sends_html_with_the_topic(self):
+        self.write_raw_config({"smtp": {"host": "smtp.invalid", "from": "n@example.com"}, "recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "push_topic": "cn-topic1"}]})
+        status, _, _ = self.call("POST", "/push/guide", user="eva", form={"id": "eva1"})
+        self.assertEqual(status, "303 See Other")
+        self.assertIn("cn-topic1", self.sent_html[0])
 
     def test_admin_view_sends_guide_for_another_user(self):
         self.write_raw_config({"smtp": {"host": "smtp.invalid", "from": "n@example.com"}, "recipients": [
@@ -1000,6 +1079,15 @@ class OwnViewAndSaveTests(WebTestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.sent[0][0], "eva@example.com")
         self.assertEqual(self.read_raw_config()["recipients"], [])  # not saved
+
+    def test_test_mail_route_sends_html(self):
+        self.write_raw_config({"admin_email": "admin@example.com",
+                               "smtp": {"host": "smtp.invalid", "from": "n@example.com"},
+                               "recipients": []})
+        status, _, _ = self.call("POST", "/test-mail", user="eva", form={
+            "email": "eva@example.com", "enabled": "on"})
+        self.assertEqual(status, "303 See Other")
+        self.assertIn("Testovací e-mail", self.sent_html[0])
 
     def test_send_test_mail_without_smtp_configured(self):
         raw = self.web.read_raw()
