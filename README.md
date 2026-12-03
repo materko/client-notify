@@ -136,6 +136,8 @@ access_control:
 - Server je v nastaveniach admina (tab Mobil), predvolený je verejný `https://ntfy.sh`. Ten vidí text upozornení.
 - Server s prístupovými právami potrebuje token. Aplikácia ho ukladá do súboru `ntfy_token` vedľa `config.json`.
 - Odoslané notifikácie sú v `state.json` pod rovnakým kľúčom ako e-maily s príponou `|push`.
+- Pri prvom zlyhaní notifikácie dostane admin e-mail. Aplikácia ju skúša znova pri každom behu až do času vývozu.
+- Notifikácia, ktorá neodíde do času vývozu, je v e-maile adminovi o zmeškaných pripomienkach (označená „(mobil)“).
 
 ### Pozvánka do kalendára (e-mail)
 

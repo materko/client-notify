@@ -829,7 +829,9 @@ def check_missed(ctx, cal, schedule):
         last_at = dt.datetime.fromisoformat(last)
         sent, errors = state.get("sent", {}), state.get("send_errors", {})
         missed = []
-        for r, sub in ctx.email_subscribers:
+        channels = [(r, sub, "", "") for r, sub in ctx.email_subscribers] + [
+            (r, sub, "|push", " (mobil)") for r, sub in getattr(ctx, "push_subscribers", [])]
+        for r, sub, suffix, via in channels:
             for wtype in sub.get("types", []):
                 rems = sub_reminders(sub, wtype)
                 for year in range(last_at.year, ctx.today.year + 1):
@@ -840,11 +842,11 @@ def check_missed(ctx, cal, schedule):
                         idx = core.last_reminder_before(d, rems, deadline - dt.timedelta(seconds=1))
                         if idx is None:
                             continue
-                        key = f"{core.recipient_key(r)}|{wtype}|{d.isoformat()}|{idx}"
+                        key = f"{core.recipient_key(r)}|{wtype}|{d.isoformat()}|{idx}{suffix}"
                         if key in sent:
                             continue
                         reason = errors.get(key, NO_RUN_REASON)
-                        who = f"{r.get('name') or r['email']} <{r['email']}>"
+                        who = f"{r.get('name') or r['email']} <{r['email']}>{via}"
                         log.warning("reminder missed: to=%s type=%s date=%s reason=%s",
                                     r["email"], wtype, d.isoformat(), reason)
                         missed.append(f"  - {who}: {fmt_date(d)} (vývoz o "
@@ -972,18 +974,34 @@ def run_feature(ctx):
                                          f"{type(e).__name__}: {e}")
     notes.append(f"{sent_count} reminder mail(s)")
     if ctx.push_subscribers and ctx.pusher:
-        push_count = 0
+        push_count, failed = 0, []
         for topic, items in due_reminders(ctx, cal, schedule, ctx.push_subscribers, "|push", "push_topic").items():
             title, text = push_message(items, ctx.today)
             try:
                 ctx.pusher.send(topic, title, text, click=ctx.web_url, tags=["wastebasket"])
                 for i in items:
                     sent[i["key"]] = ctx.now.isoformat(timespec="seconds")
+                    send_errors.pop(i["key"], None)
                 push_count += 1
             except Exception as e:  # the next run tries again until the collection time
                 ok = False
                 log.error("%s: push to %s*** failed: %s", ctx.obec.key, topic[:6], e)
+                reason = f"odoslanie zlyhalo {fmt_ts(ctx.now.isoformat())}: {type(e).__name__}: {e}"
+                if not any(i["key"] in send_errors for i in items):  # the admin gets one mail per reminder
+                    r = items[0]["recipient"]
+                    failed.append(f"  - {r.get('name') or r['email']} <{r['email']}>: {title}\n    chyba: {reason}")
+                for i in items:
+                    send_errors[i["key"]] = reason
         notes.append(f"{push_count} push(es)")
+        if failed:
+            try:
+                ctx.admin_mail("Odpad: notifikácia do mobilu zlyhala",
+                               "Tieto notifikácie do mobilu sa nepodarilo odoslať. Aplikácia ich skúša znova "
+                               "pri každom behu až do času vývozu.\n\n" + "\n".join(failed) +
+                               "\n\nOverte server ntfy v nastaveniach (tab Mobil) a log aplikácie.")
+            except Exception as e:  # the missed-reminder mail reports it again at the collection time
+                notes.append("push-failure mail failed")
+                log.error("%s: push-failure mail failed: %s", ctx.obec.key, e)
     try:
         missed = check_missed(ctx, cal, schedule)
         if missed:
