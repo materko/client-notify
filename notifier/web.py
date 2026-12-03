@@ -460,6 +460,7 @@ label.tab-l:hover{color:var(--text)}
 .tab-p .tab-bar{border:0;gap:.4rem}
 .tab-p label.tab-l{min-height:38px;padding:.35rem .9rem;border:1px solid var(--line);border-radius:999px}
 @media (min-width:641px){td.nw{white-space:nowrap}}
+@media (min-width:641px){table.list td,table.list th{padding:.45rem .8rem;vertical-align:middle}td.act{width:1%;white-space:nowrap}td.act .row-actions{flex-wrap:nowrap;justify-content:flex-end}td.act .row-actions .btn,td.act .row-actions button{min-height:32px;padding:.2rem .7rem}}
 @media (max-width:640px){
 .tab-bar,.nav{-webkit-mask-image:linear-gradient(90deg,#000 80%,transparent);mask-image:linear-gradient(90deg,#000 80%,transparent)}
 .cards{grid-template-columns:1fr 1fr;gap:.6rem}.card{padding:.7rem .8rem}.card:first-child{grid-column:1/-1}
@@ -858,7 +859,7 @@ def view_users(ident, raw, query):
             subs = (subs + " " if subs else "") + "(bez povolení)"
         rows += f"""<tr><td data-label="Login">{esc(r.get("username", "–"))}</td><td data-label="E-mail">{esc(r.get("email"))}</td>
 <td data-label="Meno">{esc(r.get("name", ""))}</td><td data-label="Odber">{esc(subs)}</td><td data-label="Aktívny">{"áno" if r.get("enabled", True) else "nie"}</td>
-<td data-label=""><div class="row-actions"><a class="btn secondary" href="/admin/user?id={esc(r["id"])}">Upraviť</a>
+<td data-label="" class="act"><div class="row-actions"><a class="btn secondary" href="/admin/user?id={esc(r["id"])}">Upraviť</a>
 <form class="inline" method="post" action="/admin/users/delete" onsubmit="return confirm('Zmazať {esc(r.get("email"))}?')">
 {hidden("csrf", csrf_token(ident.user))}{hidden("id", r["id"])}<button type="submit" class="danger">Zmazať</button></form></div></td></tr>"""
     add_open = " open" if not raw["recipients"] else ""  # without users the form is open at once
