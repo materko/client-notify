@@ -44,7 +44,8 @@ def run(cfg, args):
                 notes.append(f"{key}: off")
                 continue
             mstate = state.setdefault("modules", {}).setdefault(key, {})
-            ctx = core.RunContext(cfg, key, mstate, mailer, now, force.get(key, set()), args.dry_run)
+            ctx = core.RunContext(cfg, key, mstate, mailer, now, force.get(key, set()), args.dry_run,
+                                  history=state.setdefault("history", []))
             try:
                 mok, mnotes = m.run(ctx)
             except Exception as e:
@@ -62,6 +63,7 @@ def run(cfg, args):
             ok = ok and iok
             notes.append("invites: " + ", ".join(inotes))
 
+        core.trim_history(state)
         state["last_run"] = now.isoformat(timespec="seconds")
         if not args.dry_run:
             core.save_json(cfg["state_file"], state)

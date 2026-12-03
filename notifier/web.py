@@ -431,6 +431,7 @@ button.danger:hover{background:var(--danger-soft)}
 .muted{color:var(--muted);font-size:.9rem}
 .inline{display:inline}
 .tabs{margin:0 0 1rem}
+.ok{color:var(--brand);font-weight:600}.bad{color:#b91c1c;font-weight:600}
 .field-act{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem .8rem;margin:-.3rem 0 1rem}
 .perm{margin:0 0 .8rem}.perm>label{font-weight:700}.perm-f{margin:.2rem 0 0 1.7rem}
 .perm:has(>label input:not(:checked))>.perm-f{display:none}
@@ -479,9 +480,10 @@ table.list td[data-label=""]::before{content:none}
 
 def nav_links(ident, title):
     """Return the navigation links. The link of the current page is marked."""
-    links = [("/", "Moje nastavenia", not title.startswith(("Používatel", "Upraviť", "Nastavenia")))]
+    links = [("/", "Moje nastavenia", not title.startswith(("Používatel", "Upraviť", "Nastavenia", "Logy")))]
     if ident.admin:
         links += [("/admin/users", "Používatelia", title.startswith(("Používatel", "Upraviť"))),
+                  ("/admin/logs", "Logy", title == "Logy"),
                   ("/admin/settings", "Nastavenia", title == "Nastavenia")]
     mark = ' class="on" aria-current="page"'
     return "".join(f'<a href="{href}"{mark if on else ""}>{esc(text)}</a>' for href, text, on in links)
@@ -925,6 +927,47 @@ def view_user(ident, raw, query):
     return page(ident, f"Upraviť používateľa {r.get('email')}", body, query.get("msg", ""))
 
 
+LOG_ROWS = 40
+LOG_CHANNELS = {"email": ("E-mail", "#1d4ed8"), "push": ("Mobil", "#7c3aed"), "invite": ("Pozvánka", "#0f766e"),
+                "admin": ("Admin", "#c2410c")}
+
+
+def log_time(v):
+    """Return the time of a history record as 3.12.2026 20:05, or the text as it is."""
+    try:
+        t = dt.datetime.fromisoformat(v)
+    except (TypeError, ValueError):
+        return v or "–"
+    return f"{t.day}.{t.month}.{t.year} {t:%H:%M}"
+
+
+def view_logs(ident, raw, query):
+    """Return the page with the last LOG_ROWS sent or failed notifications, the newest first."""
+    require_admin(ident)
+    cfg = resolved(raw)
+    history = core.load_json_or_empty(cfg["state_file"]).get("history") or []
+    names = {x.get("email"): x.get("name") for x in raw["recipients"]}
+    rows = ""
+    for e in list(reversed(history))[:LOG_ROWS]:
+        label, color = LOG_CHANNELS.get(e.get("channel"), (e.get("channel", "?"), ""))
+        to = e.get("to", "")
+        who = f'{esc(names[to])}<small class="muted">{esc(to)}</small>' if names.get(to) else esc(to)
+        state = ('<span class="ok">odoslané</span>' if e.get("ok", True) else
+                 f'<span class="bad">zlyhalo</span><small class="muted">{esc(e.get("error", ""))}</small>')
+        rows += (f'<tr><td data-label="Čas" class="nw">{esc(log_time(e.get("at", "")))}</td>'
+                 f'<td data-label="Spôsob" class="nw">{pill(label, color)}</td>'
+                 f'<td data-label="Komu">{who}</td><td data-label="Čo">{esc(e.get("what", ""))}</td>'
+                 f'<td data-label="Stav">{state}</td></tr>')
+    if not rows:
+        body = '<p class="muted">Zatiaľ neodišla žiadna notifikácia.</p>'
+    else:
+        body = (f'<p class="muted">Posledných {min(len(history), LOG_ROWS)} notifikácií, najnovšia hore. '
+                'Testovacie e-maily a skúšobné notifikácie z webu tu nie sú.</p>'
+                '<div class="table-wrap"><table class="list"><tr class="head"><th>Čas</th><th>Spôsob</th>'
+                f'<th>Komu</th><th>Čo</th><th>Stav</th></tr>{rows}</table></div>')
+    return page(ident, "Logy", body, query.get("msg", ""))
+
+
 def fmt_ts(v):
     return v.replace("T", " ")[:16] if v else "–"
 
@@ -1064,7 +1107,7 @@ def admin_test_mail(ident, form):
 
 
 GET_ROUTES = {"/": view_own, "/admin/users": view_users, "/admin/user": view_user,
-              "/admin/settings": view_settings}
+              "/admin/settings": view_settings, "/admin/logs": view_logs}
 POST_ROUTES = {"/save": lambda i, f: save_recipient(i, f),
                "/test-mail": lambda i, f: save_recipient(i, f, test_only=True),
                "/admin/users/add": add_user, "/admin/users/delete": delete_user,

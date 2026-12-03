@@ -883,6 +883,7 @@ class FeatureContext:
         self.state = ctx.state.setdefault("features", {}).setdefault(obec_key, {})
         self.mailer, self.now, self.today = ctx.mailer, ctx.now, ctx.today
         self.pusher = getattr(ctx, "pusher", None)
+        self.history = getattr(ctx, "history", None)
         self.force, self.dry_run = ctx.force, ctx.dry_run
         self.admin_email, self.web_url = ctx.admin_email, ctx.web_url
         self.subscribers = [(r, sub[obec_key]) for r, sub in ctx.subscribers
@@ -962,6 +963,7 @@ def run_feature(ctx):
         html = reminder_html(items, ctx.today, ctx.web_url)
         try:
             ctx.mailer.send(email, subject, body, html=html)
+            core.record(ctx.history, ctx.now, "email", email, subject)
             for i in items:
                 sent[i["key"]] = ctx.now.isoformat(timespec="seconds")
                 send_errors.pop(i["key"], None)
@@ -969,6 +971,7 @@ def run_feature(ctx):
         except Exception as e:  # the next run tries again until the collection time
             ok = False
             log.error("%s: reminder mail to %s failed: %s", ctx.obec.key, email, e)
+            core.record(ctx.history, ctx.now, "email", email, subject, False, e)
             for i in items:
                 send_errors[i["key"]] = (f"odoslanie zlyhalo {fmt_ts(ctx.now.isoformat())}: "
                                          f"{type(e).__name__}: {e}")
@@ -979,6 +982,7 @@ def run_feature(ctx):
             title, text = push_message(items, ctx.today)
             try:
                 ctx.pusher.send(topic, title, text, click=ctx.web_url, tags=["wastebasket"])
+                core.record(ctx.history, ctx.now, "push", items[0]["recipient"]["email"], title)
                 for i in items:
                     sent[i["key"]] = ctx.now.isoformat(timespec="seconds")
                     send_errors.pop(i["key"], None)
@@ -986,6 +990,7 @@ def run_feature(ctx):
             except Exception as e:  # the next run tries again until the collection time
                 ok = False
                 log.error("%s: push to %s*** failed: %s", ctx.obec.key, topic[:6], e)
+                core.record(ctx.history, ctx.now, "push", items[0]["recipient"]["email"], title, False, e)
                 reason = f"odoslanie zlyhalo {fmt_ts(ctx.now.isoformat())}: {type(e).__name__}: {e}"
                 if not any(i["key"] in send_errors for i in items):  # the admin gets one mail per reminder
                     r = items[0]["recipient"]

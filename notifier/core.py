@@ -431,6 +431,26 @@ class Pusher:
         log.info("push sent to=%s*** title=%r", topic[:6], title)
 
 
+HISTORY_MAX = 200  # state.json keeps this many records of sent notifications
+
+
+def record(history, now, channel, to, what, ok=True, error=""):
+    """Append one sent or failed notification to the history list of state.json (None = no history)."""
+    if history is None:
+        return
+    entry = {"at": now.isoformat(timespec="seconds"), "channel": channel, "to": to, "what": what, "ok": ok}
+    if error:
+        entry["error"] = f"{type(error).__name__}: {error}"[:300] if isinstance(error, Exception) else str(error)[:300]
+    history.append(entry)
+
+
+def trim_history(state):
+    """Keep only the last HISTORY_MAX records of the history in state.json."""
+    h = state.get("history")
+    if isinstance(h, list) and len(h) > HISTORY_MAX:
+        state["history"] = h[-HISTORY_MAX:]
+
+
 def recipient_calendar_events(cfg, r, now, channel):
     """Return the calendar events of every allowed subscription of one recipient with the channel.
 
@@ -459,8 +479,9 @@ def recipient_calendar_events(cfg, r, now, channel):
 class RunContext:
     """What a module gets for one run."""
 
-    def __init__(self, cfg, key, state, mailer, now, force, dry_run):
+    def __init__(self, cfg, key, state, mailer, now, force, dry_run, history=None):
         self.cfg = cfg
+        self.history = [] if history is None else history  # the history list of state.json
         self.key = key
         self.settings = cfg["modules"][key]
         self.state = state  # the module part of state.json, the module changes it in place
@@ -475,7 +496,12 @@ class RunContext:
         self.subscribers = subscribers(cfg, key)
 
     def admin_mail(self, subject, body):
-        self.mailer.send(self.admin_email, f"[{APP_NAME}] {subject}", body)
+        try:
+            self.mailer.send(self.admin_email, f"[{APP_NAME}] {subject}", body)
+        except Exception as e:
+            record(self.history, self.now, "admin", self.admin_email, subject, False, e)
+            raise
+        record(self.history, self.now, "admin", self.admin_email, subject)
 
 
 class Module:

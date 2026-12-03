@@ -31,6 +31,13 @@
 - Modul bez funkcionalít vidí iba používateľ, ktorému ho admin povolí (`recipients[].allowed.<modul> = []`).
 - Starší `config.json` (odpad iba pre Chorvátsky Grob) prevedie aplikácia sama a existujúcim odberateľom povolí Chorvátsky Grob.
 
+## Logy
+
+- Admin vidí v menu Logy posledných 40 notifikácií: čas, spôsob, príjemcu, predmet a stav.
+- Záznam vzniká pri pripomienke e-mailom, notifikácii do mobilu, pozvánke do kalendára a e-maile adminovi, aj pri zlyhaní.
+- Záznamy sú v `state.json` pod `history`, aplikácia drží posledných 200.
+- Testovacie e-maily a skúšobné notifikácie z webu v logoch nie sú.
+
 ## Súbory
 
 | Súbor | Obsah |

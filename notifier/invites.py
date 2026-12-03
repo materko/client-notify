@@ -48,13 +48,19 @@ def message(method, ev, update):
     return f"{word}: {ev['summary']} ({when})", "\n".join(lines)
 
 
-def send(mailer, method, ev, to, seq, organizer, update, now):
+def send(mailer, method, ev, to, seq, organizer, update, now, history=None):
+    """Send one invitation or cancel. Write it to the history, also when it fails."""
     subject, body = message(method, ev, update)
     text = ics.invite(method, ev, organizer, to, seq, now, core.APP_NAME)
-    mailer.send(to, subject, body, calendar=(method, text))
+    try:
+        mailer.send(to, subject, body, calendar=(method, text))
+    except Exception as e:
+        core.record(history, now, "invite", to, subject, False, e)
+        raise
+    core.record(history, now, "invite", to, subject)
 
 
-def cancel_future(mailer, rec, organizer, now, only=None):
+def cancel_future(mailer, rec, organizer, now, only=None, history=None):
     """Send a cancel for every future sent event of one record. Return (count, ok)."""
     count, ok = 0, True
     for uid, old in sorted(rec["events"].items()):
@@ -65,7 +71,7 @@ def cancel_future(mailer, rec, organizer, now, only=None):
             continue
         ev = {"uid": uid, "start": start, "minutes": old.get("minutes", 1), "summary": old["summary"]}
         try:
-            send(mailer, "CANCEL", ev, rec["email"], old["seq"] + 1, organizer, False, now)
+            send(mailer, "CANCEL", ev, rec["email"], old["seq"] + 1, organizer, False, now, history)
         except Exception as e:  # the next run tries again
             ok = False
             log.error("invite cancel to %s failed: %s", rec["email"], e)
@@ -82,6 +88,7 @@ def sync(cfg, state, mailer, now, only=None):
     """
     organizer = parseaddr(cfg["smtp"].get("from") or "")[1] or cfg["admin_email"]
     store = state.setdefault("invites", {})
+    history = state.setdefault("history", [])
     current = {core.recipient_key(r): r for r in cfg.get("recipients", [])}
     ok, sent, updated, cancelled = True, 0, 0, 0
     for key in sorted(set(store) | set(current)):
@@ -92,7 +99,7 @@ def sync(cfg, state, mailer, now, only=None):
         rec = store.get(key) or {"email": r["email"] if r else "", "events": {}}
         rec.setdefault("events", {})
         if r and rec["email"] and rec["email"] != r["email"]:  # new address: cancel at the old one, invite the new one
-            n, c_ok = cancel_future(mailer, rec, organizer, now)
+            n, c_ok = cancel_future(mailer, rec, organizer, now, history=history)
             cancelled, ok = cancelled + n, ok and c_ok
             if not c_ok:
                 store[key] = rec
@@ -107,7 +114,7 @@ def sync(cfg, state, mailer, now, only=None):
             seq = old["seq"] + 1 if old else 0
             update = bool(old and old["status"] == "sent")
             try:
-                send(mailer, "REQUEST", ev, rec["email"], seq, organizer, update, now)
+                send(mailer, "REQUEST", ev, rec["email"], seq, organizer, update, now, history)
             except Exception as e:  # the next run tries again
                 ok = False
                 log.error("invite to %s failed: %s", rec["email"], e)
@@ -116,7 +123,7 @@ def sync(cfg, state, mailer, now, only=None):
                                   "minutes": ev.get("minutes", 1), "summary": ev["summary"]}
             updated, sent = (updated + 1, sent) if update else (updated, sent + 1)
         gone = {uid for uid in rec["events"] if uid not in wanted}
-        n, c_ok = cancel_future(mailer, rec, organizer, now, only=gone)
+        n, c_ok = cancel_future(mailer, rec, organizer, now, only=gone, history=history)
         cancelled, ok = cancelled + n, ok and c_ok
         forget = now - dt.timedelta(days=KEEP_PAST_DAYS)
         rec["events"] = {u: e for u, e in rec["events"].items() if dt.datetime.fromisoformat(e["start"]) >= forget}
@@ -139,6 +146,7 @@ def sync_now(cfg, keys, now=None):
     with core.Lock(cfg["state_file"] + ".lock", wait=True):
         state = core.load_json_or_empty(cfg["state_file"])
         ok, notes = sync(cfg, state, core.Mailer(cfg), now, only=set(keys))
+        core.trim_history(state)
         core.save_json(cfg["state_file"], state)
     log.info("invites sync after a change: %s", ", ".join(notes))
     return ok, notes
