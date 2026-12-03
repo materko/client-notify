@@ -8,6 +8,8 @@
 - A changed PDF file causes an e-mail to the admin and to all subscribers of the module.
 - Every run compares the table dates with the PDF data in calendar_data.json.
 - A difference between a table and the PDF data causes one e-mail to the admin.
+- A reminder goes out at any run before the collection time of the subscription (collection_at, default 05:00).
+- A reminder that did not go out before the collection time causes an e-mail to the admin with the reason.
 """
 
 import collections
@@ -323,6 +325,23 @@ def type_label(cal, sub, wtype, detail=""):
 
 # ------------------------------------------------------------- reminders ---
 
+DEFAULT_COLLECTION_AT = "05:00"
+
+
+def collection_time(sub):
+    """Return the collection time of a subscription (collection_at, default 05:00)."""
+    return dt.time.fromisoformat(sub.get("collection_at") or DEFAULT_COLLECTION_AT)
+
+
+def collection_deadline(sub, d, tz):
+    """Return the moment of the collection on date d. No reminder goes out at this moment or later."""
+    return dt.datetime.combine(d, collection_time(sub), tzinfo=tz)
+
+
+def sub_reminders(sub, wtype):
+    return core.sorted_reminders((sub.get("reminders_by_type") or {}).get(wtype) or sub["reminders"])
+
+
 def due_reminders(ctx, cal, schedule):
     """Return {email: [item, ...]} with the reminders that are due now."""
     sent = ctx.state.setdefault("sent", {})
@@ -330,13 +349,14 @@ def due_reminders(ctx, cal, schedule):
     result = {}
     for r, sub in ctx.subscribers:
         for wtype in sub.get("types", []):
-            rems = core.sorted_reminders((sub.get("reminders_by_type") or {}).get(wtype) or sub["reminders"])
+            rems = sub_reminders(sub, wtype)
             max_before = max(int(x["days_before"]) for x in rems)
             for year in years:
                 for d, detail in schedule.items(sub, wtype, year):
                     if d < ctx.today or d > ctx.today + dt.timedelta(days=max_before):
                         continue
-                    idx = core.due_reminder(d, rems, ctx.now, ctx.late_limit)
+                    deadline = collection_deadline(sub, d, ctx.now.tzinfo)
+                    idx = core.due_reminder(d, rems, ctx.now, deadline)
                     if idx is None:
                         continue
                     key = f"{core.recipient_key(r)}|{wtype}|{d.isoformat()}|{idx}"
@@ -512,6 +532,53 @@ def check_pdf_vs_tables(ctx, cal, schedule):
     ctx.state["mismatch_reported"] = report
 
 
+NO_RUN_REASON = ("pripomienka sa pred časom vývozu neodoslala: beh aplikácie v tom čase neprebehol "
+                 "(server alebo služba nebežala) alebo odber vznikol neskoro")
+
+
+def check_missed(ctx, cal, schedule):
+    """Tell the admin about the reminders that did not go out before the collection time.
+
+    - The check looks at the collections whose time falls between the previous run and now.
+    - The first run (no previous run in the state) only stores the time of the run.
+    """
+    state = ctx.state
+    last = state.get("last_run_at")
+    if last:
+        last_at = dt.datetime.fromisoformat(last)
+        sent, errors = state.get("sent", {}), state.get("send_errors", {})
+        missed = []
+        for r, sub in ctx.subscribers:
+            for wtype in sub.get("types", []):
+                rems = sub_reminders(sub, wtype)
+                for year in range(last_at.year, ctx.today.year + 1):
+                    for d, detail in schedule.items(sub, wtype, year):
+                        deadline = collection_deadline(sub, d, ctx.now.tzinfo)
+                        if not last_at < deadline <= ctx.now:
+                            continue
+                        idx = core.last_reminder_before(d, rems, deadline - dt.timedelta(seconds=1))
+                        if idx is None:
+                            continue
+                        key = f"{core.recipient_key(r)}|{wtype}|{d.isoformat()}|{idx}"
+                        if key in sent:
+                            continue
+                        reason = errors.get(key, NO_RUN_REASON)
+                        who = f"{r.get('name') or r['email']} <{r['email']}>"
+                        log.warning("reminder missed: to=%s type=%s date=%s reason=%s",
+                                    r["email"], wtype, d.isoformat(), reason)
+                        missed.append(f"  - {who}: {fmt_date(d)} (vývoz o "
+                                      f"{collection_time(sub).strftime('%H:%M')}), "
+                                      f"{type_label(cal, sub, wtype, detail)}\n"
+                                      f"    chyba: {reason}")
+        if missed:
+            ctx.admin_mail("Odpad: pripomienky sa nepodarilo odoslať načas",
+                           "Tieto pripomienky sa neodoslali pred časom vývozu príjemcu. "
+                           "Aplikácia ich už neposiela.\n\n" + "\n".join(missed) +
+                           "\n\nOverte SMTP v nastaveniach a log aplikácie.")
+    state["last_run_at"] = ctx.now.isoformat(timespec="seconds")
+    return len(missed) if last else 0
+
+
 def fmt_ts(v):
     return v.replace("T", " ")[:16] if v else "–"
 
@@ -555,6 +622,17 @@ class Module(core.Module):
             if t not in types:
                 errors.append(f"{who}: reminders_by_type má neznámy typ '{t}'")
             core.check_reminders(f"{who} ({t})", rems, errors)
+        try:
+            limit = collection_time(sub)
+        except (ValueError, TypeError):
+            errors.append(f"{who}: neplatný čas vývozu '{sub.get('collection_at')}' (tvar HH:MM)")
+        if not errors:
+            for rem in [*(sub.get("reminders") or []),
+                        *[x for rems in (sub.get("reminders_by_type") or {}).values() for x in rems]]:
+                if int(rem["days_before"]) <= 0 and dt.time.fromisoformat(rem.get("at", "18:00")) >= limit:
+                    errors.append(f"{who}: pripomienka v deň vývozu o {rem.get('at', '18:00')} nie je pred "
+                                  f"časom vývozu {limit.strftime('%H:%M')}. Zmeňte čas vývozu na neskorší "
+                                  f"alebo pripomienku na skorší čas.")
         return errors
 
     # run
@@ -570,17 +648,31 @@ class Module(core.Module):
         schedule = load_schedule(ctx.settings)
 
         sent_count = 0
+        send_errors = ctx.state.setdefault("send_errors", {})
         for email, items in due_reminders(ctx, cal, schedule).items():
             subject, body = reminder_message(items, ctx.today)
             try:
                 ctx.mailer.send(email, subject, body)
                 for i in items:
                     ctx.state["sent"][i["key"]] = ctx.now.isoformat(timespec="seconds")
+                    send_errors.pop(i["key"], None)
                 sent_count += 1
-            except Exception as e:
+            except Exception as e:  # the next run tries again until the collection time
                 ok = False
                 log.error("reminder mail to %s failed: %s", email, e)
+                for i in items:
+                    send_errors[i["key"]] = (f"odoslanie zlyhalo {fmt_ts(ctx.now.isoformat())}: "
+                                             f"{type(e).__name__}: {e}")
         notes.append(f"{sent_count} reminder mail(s)")
+        try:
+            missed = check_missed(ctx, cal, schedule)
+            if missed:
+                ok = False
+                notes.append(f"{missed} missed reminder(s)")
+        except Exception as e:  # the admin mail failed: the next run reports the same reminders
+            ok = False
+            notes.append("missed-reminder mail failed")
+            log.error("missed-reminder mail failed: %s", e)
 
         if not check_page(ctx, force="page" in ctx.force):
             ok = False
@@ -601,6 +693,8 @@ class Module(core.Module):
         cutoff = (ctx.today - dt.timedelta(days=60)).isoformat()
         ctx.state["sent"] = {k: v for k, v in ctx.state.get("sent", {}).items()
                              if k.split("|")[2] >= cutoff}
+        ctx.state["send_errors"] = {k: v for k, v in ctx.state.get("send_errors", {}).items()
+                                    if k.split("|")[2] >= cutoff}
         return ok, notes
 
     def upcoming(self, cfg, sub, today, days):
@@ -639,6 +733,9 @@ class Module(core.Module):
 <label>Oblasť<br><select name="{prefix}zko_area">{options(areas, z.get("area", ""))}</select></label>
 <label>Frekvencia vývozu zmesového odpadu<br><select name="{prefix}zko_frequency">{options(freqs, z.get("frequency", ""))}</select></label>
 <p class="muted">Oblasť určuje aj tabuľku obce, z ktorej idú ostatné termíny.</p>
+<h3>Čas vývozu</h3>
+<label>Vývoz začína v deň vývozu o<br><input type="time" name="{prefix}collection_at" required value="{esc(sub.get("collection_at") or DEFAULT_COLLECTION_AT)}"></label>
+<p class="muted">Pripomienka, ktorá sa neodošle do tohto času (napríklad pre chybu servera), sa už nepošle.</p>
 <h3>Kedy poslať pripomienku</h3>{reminder_rows(prefix, sub.get("reminders"))}{by_type}"""
 
     def form_parse(self, form, old_sub, cfg, prefix):
@@ -654,6 +751,11 @@ class Module(core.Module):
         else:
             sub.pop("zko", None)
         sub["reminders"] = parse_reminders(form, prefix)
+        at = form.get(f"{prefix}collection_at", "").strip()
+        try:
+            sub["collection_at"] = dt.time.fromisoformat(at).strftime("%H:%M") if at else DEFAULT_COLLECTION_AT
+        except ValueError:
+            sub["collection_at"] = at  # subscription_errors reports the bad value
         return sub
 
     def settings_html(self, settings, form, prefix):
@@ -673,6 +775,7 @@ class Module(core.Module):
         sheet_d = number_field(form, prefix + "sheets_interval_days", 1, 60, "Tabuľky", errors)
         if len(errors) > n:
             return
+        settings.pop("collection_at", None)  # the collection time lives in each subscription
         settings.setdefault("page_check", {})["interval_hours"] = pdf_h
         settings.setdefault("sheets", {}).update({"enabled": prefix + "sheets_enabled" in form,
                                                   "interval_days": sheet_d})

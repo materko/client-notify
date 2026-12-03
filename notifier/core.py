@@ -107,7 +107,6 @@ def default_config():
                  "password_file": "smtp_password", "from": ""},
         "kuma": {"push_url": ""},
         "logging": {"level": "INFO", "syslog": False},
-        "late_limit_hours": 12,
         "modules": {k: m.default_settings() for k, m in MODULES.items()},
         "recipients": [],
     }
@@ -224,22 +223,31 @@ def sorted_reminders(rems):
     return sorted(rems, key=lambda x: (-int(x["days_before"]), dt.time.fromisoformat(x.get("at", "18:00"))))
 
 
-def due_reminder(d, rems, now, late_limit):
-    """Return the index of the last reminder row that is due now for the event date d, or None.
+def last_reminder_before(d, rems, moment):
+    """Return the index of the last reminder row for the event date d that is due at moment, or None.
 
     - rems must come from sorted_reminders().
-    - A reminder that is late by more than late_limit is not sent (e.g. the server was down).
     """
-    due_idx = due_at = None
+    due_idx = None
     for idx, rem in enumerate(rems):
         at = dt.time.fromisoformat(rem.get("at", "18:00"))
         notify_at = dt.datetime.combine(d - dt.timedelta(days=int(rem["days_before"])), at,
-                                        tzinfo=now.tzinfo)
-        if notify_at <= now:
-            due_idx, due_at = idx, notify_at
-    if due_idx is None or now - due_at > late_limit:
-        return None
+                                        tzinfo=moment.tzinfo)
+        if notify_at <= moment:
+            due_idx = idx
     return due_idx
+
+
+def due_reminder(d, rems, now, deadline):
+    """Return the index of the last reminder row that is due now for the event date d, or None.
+
+    - rems must come from sorted_reminders().
+    - A reminder is sent at any time before deadline, e.g. after a failed SMTP attempt.
+    - At deadline and later the reminder is not sent.
+    """
+    if now >= deadline:
+        return None
+    return last_reminder_before(d, rems, now)
 
 
 # ------------------------------------------------------------------ http ---
@@ -319,7 +327,6 @@ class RunContext:
         self.force = force  # set of words from --force <module>.<word>
         self.dry_run = dry_run
         self.admin_email = cfg["admin_email"]
-        self.late_limit = dt.timedelta(hours=float(cfg.get("late_limit_hours", 12)))
         self.subscribers = subscribers(cfg, key)
 
     def admin_mail(self, subject, body):

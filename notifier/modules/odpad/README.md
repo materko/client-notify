@@ -19,6 +19,10 @@
 - Každý beh porovná termíny ZKO, BIO, KU, PKV a PAP v tabuľke s `calendar_data.json`.
 - Keď sa termíny líšia, admin dostane jeden e-mail `Odpad: tabuľka a PDF sa nezhodujú` so zoznamom dátumov.
 - Nový e-mail príde iba vtedy, keď sa zoznam rozdielov zmení.
+- Každý používateľ má v odbere čas vývozu (`collection_at`, predvolene 05:00 v deň vývozu).
+- Pripomienka ide pri každom behu po svojom čase, kým nepríde čas vývozu, napríklad aj po zlyhaní SMTP.
+- Od času vývozu sa pripomienka nepošle. Admin dostane e-mail so zoznamom zmeškaných pripomienok, príjemcom a chybou.
+- Formulár neuloží pripomienku v deň vývozu s časom od času vývozu a povie, ktorý čas treba zmeniť.
 - `--force odpad.tables` stiahne tabuľky hneď, `--force odpad.page` skontroluje PDF hneď.
 
 ## Druhy odpadu
@@ -46,6 +50,7 @@
     "types": ["zko", "plast", "akcie"],
     "zko": {"area": "chgrob", "frequency": "F26"},
     "reminders": [{"days_before": 1, "at": "18:00"}],
+    "collection_at": "05:00",
     "reminders_by_type": {"akcie": [{"days_before": 3, "at": "18:00"}]}
   }
 }

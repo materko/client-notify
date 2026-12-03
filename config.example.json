@@ -21,8 +21,6 @@
     "file": ""
   },
 
-  "late_limit_hours": 12,
-
   "modules": {
     "odpad": {
       "enabled": true,
@@ -59,7 +57,8 @@
       "subscriptions": {
         "odpad": {
           "types": ["plast", "papier", "papier_1100l"],
-          "reminders": [{"days_before": 2, "at": "08:00"}, {"days_before": 0, "at": "06:00"}]
+          "reminders": [{"days_before": 2, "at": "08:00"}, {"days_before": 1, "at": "20:00"}],
+          "collection_at": "06:30"
         }
       }
     }

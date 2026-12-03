@@ -417,9 +417,6 @@ def view_settings(ident, raw, query, errors=(), form=None):
 {checkbox("smtp_password_clear", "Zmazať uložené heslo", False)}
 <label>Odosielateľ (From)<br><input type="text" name="smtp_from" value="{val("smtp_from", smtp.get("from", ""))}" placeholder="Upozornenia &lt;upozornenia@example.com&gt;"></label>
 </fieldset>
-<fieldset><legend>Pripomienky</legend>
-<label>Neposielať pripomienku, ktorá mešká viac ako (hodín)<br><input type="number" name="late_limit_hours" min="1" max="48" value="{val("late_limit_hours", raw.get("late_limit_hours", 12))}"></label>
-</fieldset>
 {modules}
 <fieldset><legend>Uptime Kuma</legend>
 <label>Push URL {"(uložená, prázdne pole = nemeniť)" if has_kuma else "(nie je uložená)"}<br><input type="password" name="kuma_push_url" autocomplete="off"></label>
@@ -440,7 +437,6 @@ def save_settings(ident, form):
         if not core.valid_email(admin_email):
             errors.append("E-mail admina nie je platný.")
         port = number_field(form, "smtp_port", 1, 65535, "Port", errors)
-        late = number_field(form, "late_limit_hours", 1, 48, "Oneskorenie", errors)
         security = form.get("smtp_security", "starttls")
         if security not in ("starttls", "ssl", "none"):
             errors.append("Neznáme šifrovanie.")
@@ -466,7 +462,7 @@ def save_settings(ident, form):
             write_secret_file(pw_path, form["smtp_password"])
         elif "smtp_password_clear" in form and os.path.exists(pw_path):
             os.remove(pw_path)
-        raw["late_limit_hours"] = late
+        raw.pop("late_limit_hours", None)  # replaced by the event time of each module
         if kuma:
             raw.setdefault("kuma", {})["push_url"] = kuma
         elif "kuma_clear" in form:
