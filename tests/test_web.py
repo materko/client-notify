@@ -1033,6 +1033,30 @@ class AdminUsersTests(WebTestCase):
         status, _, _ = self.call("GET", "/admin/user", user="morky", groups="admins", query="id=nope")
         self.assertEqual(status, "404 Not Found")
 
+    def test_user_row_actions_cell_holds_edit_and_delete(self):
+        self.write_raw_config({"recipients": [
+            {"id": "j", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
+        _, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        row_start = body.index('<td data-label="Login">jan</td>')
+        row_html = body[row_start:body.index("</tr>", row_start)]
+        self.assertIn('<td data-label="" class="act">', row_html)
+        actions_start = row_html.index('<div class="row-actions">')
+        actions_html = row_html[actions_start:row_html.index("</div>", actions_start)]
+        self.assertIn(">Upraviť<", actions_html)
+        self.assertIn(">Zmazať<", actions_html)
+
+    def test_css_has_compact_desktop_rules_for_actions_cell(self):
+        self.assertIn("td.act{width:1%;white-space:nowrap}", self.web.CSS)
+        self.assertIn("td.act .row-actions{flex-wrap:nowrap;justify-content:flex-end}", self.web.CSS)
+        self.assertIn(
+            "@media (min-width:641px){table.list td,table.list th{padding:.45rem .8rem;vertical-align:middle}",
+            self.web.CSS)
+
+    def test_css_still_has_mobile_table_list_rules(self):
+        self.assertIn("@media (max-width:640px){", self.web.CSS)
+        self.assertIn("table.list thead,table.list tr.head{display:none}", self.web.CSS)
+        self.assertIn('table.list td[data-label=""]::before{content:none}', self.web.CSS)
+
 
 class AddUserDetailsTests(WebTestCase):
     def test_add_user_details_is_open_when_there_are_no_recipients(self):
