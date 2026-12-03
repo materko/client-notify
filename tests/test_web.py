@@ -932,7 +932,7 @@ class AdminPermissionsTests(WebTestCase):
             {"id": "jan1", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
         status, _, _ = self.call("POST", "/save", user="morky", groups="admins", form={
             "id": "jan1", "admin_view": "1", "username": "jan", "email": "jan@example.com",
-            "enabled": "on", "allow_odpad_chorvatsky_grob": "on"})
+            "enabled": "on", "allow_odpad": "on", "allow_odpad_chorvatsky_grob": "on"})
         self.assertEqual(status, "303 See Other")
         raw = self.read_raw_config()
         self.assertEqual(raw["recipients"][0]["allowed"]["odpad"], ["chorvatsky_grob"])
@@ -956,7 +956,7 @@ class AdminPermissionsTests(WebTestCase):
              "allowed": {"odpad": ["chorvatsky_grob", "zohor"]}}]})
         status, _, body = self.call("POST", "/save", user="morky", groups="admins", form={
             "id": "jan1", "admin_view": "1", "username": "jan", "email": "jan@example.com",
-            "enabled": "on", "allow_odpad_zohor": "on", "m_odpad_zohor_type_plast": "on",
+            "enabled": "on", "allow_odpad": "on", "allow_odpad_zohor": "on", "m_odpad_zohor_type_plast": "on",
             "m_odpad_zohor_collection_at": "05:00", "m_odpad_zohor_ch_email": "on",
             "m_odpad_zohor_rem_days_0": "1", "m_odpad_zohor_rem_at_0": "18:00"})
         self.assertEqual(status, "303 See Other", body)
@@ -1265,12 +1265,13 @@ class AddUserPermissionsTests(WebTestCase):
     def test_add_form_has_the_module_and_feature_checkboxes(self):
         _, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
         self.assertIn("<legend>Moduly a funkcionality</legend>", body)
+        self.assertIn('name="allow_odpad"', body)
         self.assertIn('name="allow_odpad_chorvatsky_grob"', body)
         self.assertIn('name="allow_odpad_zohor"', body)
 
     def test_add_with_a_feature_saves_it_and_opens_the_subscriptions_tab(self):
         status, loc, _ = self.call("POST", "/admin/users/add", user="morky", groups="admins", form={
-            "email": "n@example.com", "name": "N", "allow_odpad_chorvatsky_grob": "on"})
+            "email": "n@example.com", "name": "N", "allow_odpad": "on", "allow_odpad_chorvatsky_grob": "on"})
         self.assertEqual(status, "303 See Other")
         r = self.read_raw_config()["recipients"][0]
         self.assertEqual(r["allowed"], {"odpad": ["chorvatsky_grob"]})
@@ -1281,4 +1282,167 @@ class AddUserPermissionsTests(WebTestCase):
             "email": "n@example.com"})
         self.assertEqual(status, "303 See Other")
         self.assertIn("&tab=povolenia&msg=", loc)
-        self.assertEqual(self.read_raw_config()["recipients"][0]["allowed"], {"odpad": []})
+        self.assertEqual(self.read_raw_config()["recipients"][0]["allowed"], {})
+
+
+class PlainModule(core.Module):
+    key = "plain"
+    title = "Bez funkcionalít"
+
+    def form_html(self, cfg, sub, prefix, features=None):
+        return f'<input name="{prefix}x">'
+
+    def form_parse(self, form, old_sub, cfg, prefix, features=None):
+        return {"x": 1} if f"{prefix}x" in form else None
+
+
+class ModulePermissionTests(WebTestCase):
+    def cfg(self):
+        return self.web.resolved(self.web.read_raw())
+
+    def test_allowed_from_form_needs_the_module_checkbox(self):
+        cfg = self.cfg()
+        self.assertEqual(self.web.allowed_from_form({"allow_odpad_zohor": "on"}, cfg), {})
+        self.assertEqual(self.web.allowed_from_form({"allow_odpad": "on", "allow_odpad_zohor": "on"}, cfg),
+                         {"odpad": ["zohor"]})
+
+    def test_allowed_errors_for_a_module_without_a_feature(self):
+        cfg = self.cfg()
+        self.assertEqual(len(self.web.allowed_errors({"odpad": []}, cfg)), 1)
+        self.assertEqual(self.web.allowed_errors({"odpad": ["zohor"]}, cfg), [])
+        self.assertEqual(self.web.allowed_errors({}, cfg), [])
+
+    def test_has_permissions(self):
+        cfg = self.cfg()
+        self.assertTrue(self.web.has_permissions({"allowed": {"odpad": ["zohor"]}}, cfg))
+        self.assertFalse(self.web.has_permissions({"allowed": {"odpad": []}}, cfg))
+        self.assertFalse(self.web.has_permissions({}, cfg))
+
+    def test_allowed_html_has_the_module_checkbox_above_its_features(self):
+        html = self.web.allowed_html(self.cfg(), {"allowed": {"odpad": ["zohor"]}})
+        self.assertIn('<div class="perm"><label><input type="checkbox" name="allow_odpad" checked> Vývoz odpadu</label>', html)
+        self.assertIn('<div class="perm-f">', html)
+        self.assertLess(html.index('name="allow_odpad"'), html.index('name="allow_odpad_zohor"'))
+        self.assertIn(".perm:has(>label input:not(:checked))>.perm-f{display:none}", self.web.CSS)
+
+    def test_allowed_html_marks_a_disabled_module(self):
+        raw = self.web.read_raw()
+        raw["modules"]["odpad"]["enabled"] = False
+        html = self.web.allowed_html(self.web.resolved(raw), {})
+        self.assertIn("Vývoz odpadu (vypnutý)", html)
+
+    def test_admin_save_with_the_module_but_no_feature_is_an_error(self):
+        self.write_raw_config({"recipients": [{"id": "jan1", "email": "jan@example.com", "subscriptions": {}}]})
+        status, _, body = self.call("POST", "/save", user="morky", groups="admins", form={
+            "id": "jan1", "admin_view": "1", "email": "jan@example.com", "enabled": "on", "allow_odpad": "on"})
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("zaškrtnite aspoň jednu funkcionalitu", body)
+
+    def test_add_user_with_the_module_but_no_feature_is_an_error(self):
+        status, _, body = self.call("POST", "/admin/users/add", user="morky", groups="admins", form={
+            "email": "n@example.com", "allow_odpad": "on"})
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("zaškrtnite aspoň jednu funkcionalitu", body)
+
+    def test_module_without_features_needs_the_permission_in_the_form(self):
+        plain = PlainModule()
+        with mock.patch.dict(self.web.MODULES, {"plain": plain}):
+            cfg = self.cfg()
+            self.assertEqual([k for k, *_ in self.web.visible_modules(cfg, {}, admin=False)], [])
+            self.assertEqual([k for k, *_ in self.web.visible_modules(cfg, {"allowed": {"plain": []}}, admin=False)],
+                             ["plain"])
+            self.assertEqual([k for k, *_ in self.web.visible_modules(cfg, {}, admin=True)], ["odpad", "plain"])
+            self.assertEqual(self.web.allowed_from_form({"allow_plain": "on"}, cfg), {"plain": []})
+            r = {"allowed": {}, "subscriptions": {"plain": {"x": 1}}}
+            self.assertEqual(self.web.drop_unallowed(r, cfg), ["Bez funkcionalít"])
+            self.assertEqual(r["subscriptions"], {})
+
+    def test_admin_own_save_allows_a_module_without_features(self):
+        plain = PlainModule()
+        with mock.patch.dict(self.web.MODULES, {"plain": plain}):
+            cfg = self.cfg()
+            r = self.web.recipient_from_form({"email": "m@example.com", "m_plain_x": "on"}, {"id": "m"}, cfg,
+                                             admin_view=False, admin=True)
+        self.assertEqual(r["allowed"], {"plain": []})
+
+
+class InviteSyncLaterTests(WebTestCase):
+    SUB = {"types": ["bio"], "channels": ["invite"]}
+
+    def smtp_raw(self, recipients=()):
+        self.write_raw_config({"smtp": {"host": "smtp.invalid", "from": "n@example.com"},
+                               "recipients": list(recipients)})
+
+    def test_uses_invite(self):
+        self.assertTrue(self.web.uses_invite({"subscriptions": {"odpad": {"zohor": self.SUB}}}))
+        self.assertTrue(self.web.uses_invite({"subscriptions": {"x": self.SUB}}))
+        self.assertFalse(self.web.uses_invite({"subscriptions": {"odpad": {"zohor": {"types": ["bio"]}}}}))
+        self.assertFalse(self.web.uses_invite(None))
+
+    def test_run_later_runs_the_function_in_a_thread_and_logs_an_error(self):
+        done = []
+        with mock.patch.object(self.web.threading, "Thread") as thread:
+            self.web.run_later(done.append, 1)
+            work = thread.call_args.kwargs["target"]
+            self.assertTrue(thread.call_args.kwargs["daemon"])
+            work()
+        self.assertEqual(done, [1])
+        with mock.patch.object(self.web.threading, "Thread") as thread, \
+                self.assertLogs("notifier", "ERROR") as logs:
+            self.web.run_later(lambda: 1 / 0)
+            thread.call_args.kwargs["target"]()
+        self.assertIn("background job", logs.output[0])
+
+    def test_run_later_starts_a_real_thread(self):
+        import threading
+        ev = threading.Event()
+        self.web.run_later(ev.set)
+        self.assertTrue(ev.wait(5))
+
+    def test_sync_invites_later_takes_only_recipients_with_the_invite_channel(self):
+        self.smtp_raw()
+        raw = self.web.read_raw()
+        with mock.patch.object(self.web, "run_later") as later:
+            self.web.sync_invites_later(raw, [{"id": "a", "subscriptions": {"x": self.SUB}},
+                                              {"id": "b", "subscriptions": {}}, None])
+        fn, cfg, keys = later.call_args.args
+        self.assertIs(fn, self.web.invites.sync_now)
+        self.assertEqual(keys, {"a"})
+
+    def test_sync_invites_later_does_nothing_without_smtp_or_keys(self):
+        raw = self.web.read_raw()
+        with mock.patch.object(self.web, "run_later") as later:
+            self.web.sync_invites_later(raw, [{"id": "a", "subscriptions": {"x": self.SUB}}])
+            self.smtp_raw()
+            self.web.sync_invites_later(self.web.read_raw(), [{"id": "b", "subscriptions": {}}])
+        later.assert_not_called()
+
+    def test_save_that_removes_the_invite_channel_syncs_at_once(self):
+        self.smtp_raw([{"id": "eva1", "username": "eva", "email": "eva@example.com",
+                        "subscriptions": {"odpad": {"chorvatsky_grob": dict(self.SUB, collection_at="05:00",
+                                                                           reminders=[{"days_before": 1, "at": "18:00"}])}},
+                        "allowed": {"odpad": ["chorvatsky_grob"]}}])
+        with mock.patch.object(self.web, "run_later") as later:
+            status, _, body = self.call("POST", "/save", user="eva", form={
+                "id": "eva1", "email": "eva@example.com", "enabled": "on"})
+        self.assertEqual(status, "303 See Other", body)
+        self.assertEqual(later.call_args.args[2], {"eva1"})
+
+    def test_delete_of_a_user_with_invites_syncs_at_once(self):
+        self.smtp_raw([{"id": "u1", "email": "a@b.cd", "subscriptions": {"odpad": {"zohor": self.SUB}}}])
+        with mock.patch.object(self.web, "run_later") as later:
+            status, _, _ = self.call("POST", "/admin/users/delete", user="morky", groups="admins", form={"id": "u1"})
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(later.call_args.args[2], {"u1"})
+
+    def test_settings_save_syncs_every_recipient_with_invites(self):
+        self.smtp_raw([{"id": "u1", "email": "a@b.cd", "subscriptions": {"odpad": {"zohor": self.SUB}}},
+                       {"id": "u2", "email": "c@d.ef", "subscriptions": {}}])
+        form = {"admin_email": "admin@example.com", "smtp_port": "587", "smtp_host": "smtp.invalid",
+                "smtp_from": "n@example.com",
+                **{f"m_odpad_{o}_{k}": v for o in ("chorvatsky_grob", "zohor")
+                   for k, v in (("pdf_interval_hours", "24"), ("sheets_interval_days", "7"))}}
+        with mock.patch.object(self.web, "run_later") as later:
+            status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins", form=form)
+        self.assertEqual(status, "303 See Other", body)
+        self.assertEqual(later.call_args.args[2], {"u1"})

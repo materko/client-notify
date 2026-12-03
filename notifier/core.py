@@ -142,6 +142,18 @@ def allowed_features(r, key, module, settings, admin=False):
     return [k for k in enabled if k in granted]
 
 
+def module_allowed(r, key, module, settings):
+    """Return True when the admin allows the module to the recipient.
+
+    - A module with features is allowed with at least one allowed feature.
+    - A module without features is allowed when recipients[].allowed has its key.
+    """
+    allowed = r.get("allowed") or {}
+    if module.features(settings):
+        return bool(allowed.get(key))
+    return key in allowed
+
+
 def resolve_config(raw, base):
     """Return a migrated copy of the config with absolute paths and the settings of every module."""
     from .modules import MODULES
@@ -245,8 +257,12 @@ def setup_logging(cfg):
 
 def subscribers(cfg, key):
     """Return [(recipient, subscription)] for the enabled recipients of one module."""
+    from .modules import MODULES
+    m, settings = MODULES.get(key), cfg["modules"].get(key, {})
+    featureless = m is not None and not m.features(settings)  # a module with features checks them itself
     return [(r, r["subscriptions"][key]) for r in cfg.get("recipients", [])
-            if r.get("enabled", True) is not False and key in (r.get("subscriptions") or {})]
+            if r.get("enabled", True) is not False and key in (r.get("subscriptions") or {})
+            and not (featureless and key not in (r.get("allowed") or {}))]
 
 
 def recipient_key(r):
@@ -387,7 +403,7 @@ def recipient_calendar_events(cfg, r, now, channel):
             continue
         m = MODULES[key]
         feats = allowed_features(r, key, m, cfg["modules"][key])  # only allowed features
-        if feats is not None and not feats:
+        if (feats is not None and not feats) or not module_allowed(r, key, m, cfg["modules"][key]):
             continue
         for ev in m.calendar_events(cfg, sub, now, feats, channel):
             events.append(dict(ev, uid=f"{ev['uid']}-{uid_base}@{APP_NAME}"))

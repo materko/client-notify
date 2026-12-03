@@ -21,13 +21,14 @@ import re
 import secrets
 import socketserver
 import sys
+import threading
 import urllib.parse
 import uuid
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 from zoneinfo import ZoneInfo
 
-from . import core, ics
+from . import core, ics, invites
 from .modules import MODULES
 from .ui import checkbox, esc, hidden, number_field, options, tabs
 
@@ -110,6 +111,8 @@ def visible_modules(cfg, r, admin):
     out = []
     for k, m in enabled_modules(cfg):
         feats = form_features(cfg, r, k, m, admin)
+        if feats is None and not admin and not core.module_allowed(r, k, m, cfg["modules"][k]):
+            continue
         if feats is None or feats:
             out.append((k, m, feats))
     return out
@@ -119,13 +122,14 @@ def allowed_html(cfg, r, legend="Povolenia"):
     """Return the admin checkboxes that allow the features of every module to one recipient."""
     parts = []
     for k, m in MODULES.items():
-        feats = m.features(cfg["modules"][k])
-        if not feats:
-            continue
+        settings = cfg["modules"][k]
+        feats = m.features(settings)
         granted = set(((r.get("allowed") or {}).get(k)) or [])
-        boxes = "".join(checkbox(f"allow_{k}_{f}", title + ("" if on else " (vypnutá)"), f in granted)
-                        for f, title, on in feats)
-        parts.append(f"<h3>{esc(m.title)}</h3>{boxes}")
+        title = m.title + ("" if settings.get("enabled", True) is not False else " (vypnutý)")
+        boxes = "".join(checkbox(f"allow_{k}_{f}", t + ("" if on else " (vypnutá)"), f in granted)
+                        for f, t, on in feats)
+        parts.append(f'<div class="perm">{checkbox(f"allow_{k}", title, core.module_allowed(r, k, m, settings))}'
+                     + (f'<div class="perm-f">{boxes}</div>' if boxes else "") + "</div>")
     if not parts:
         return ""
     return (f'<fieldset><legend>{esc(legend)}</legend><p class="muted">Používateľ vidí a dostáva iba '
@@ -133,9 +137,20 @@ def allowed_html(cfg, r, legend="Povolenia"):
 
 
 def allowed_from_form(form, cfg):
-    """Return recipients[].allowed from the admin checkboxes."""
+    """Return recipients[].allowed from the admin checkboxes. A module without its checkbox has no key."""
     return {k: [f for f, _, _ in m.features(cfg["modules"][k]) if f"allow_{k}_{f}" in form]
-            for k, m in MODULES.items() if m.features(cfg["modules"][k])}
+            for k, m in MODULES.items() if f"allow_{k}" in form}
+
+
+def allowed_errors(allowed, cfg):
+    """Return errors for an allowed module with features but without an allowed feature."""
+    return [f"Modul {m.title}: zaškrtnite aspoň jednu funkcionalitu alebo zrušte povolenie modulu."
+            for k, m in MODULES.items() if k in allowed and m.features(cfg["modules"][k]) and not allowed[k]]
+
+
+def has_permissions(r, cfg):
+    """Return True when the admin allows at least one module to the recipient."""
+    return any(core.module_allowed(r, k, m, cfg["modules"][k]) for k, m in MODULES.items())
 
 
 def drop_unallowed(r, cfg):
@@ -147,6 +162,10 @@ def drop_unallowed(r, cfg):
     subs = r.get("subscriptions") or {}
     for k, m in MODULES.items():
         feats = {f: title for f, title, _ in m.features(cfg["modules"][k])}
+        if not feats and k in subs and k not in (r.get("allowed") or {}):
+            removed.append(m.title)
+            del subs[k]
+            continue
         if not feats or not isinstance(subs.get(k), dict):
             continue
         granted = set(((r.get("allowed") or {}).get(k)) or [])
@@ -170,6 +189,36 @@ def uses_calendar(r):
         if any(isinstance(x, dict) and "calendar" in core.channels_of(x) for x in subs):
             return True
     return False
+
+
+def uses_invite(r):
+    """Return True when a subscription of the recipient has the invite channel."""
+    for sub in ((r or {}).get("subscriptions") or {}).values():
+        subs = sub.values() if isinstance(sub, dict) and "types" not in sub else [sub]
+        if any(isinstance(x, dict) and "invite" in core.channels_of(x) for x in subs):
+            return True
+    return False
+
+
+def run_later(fn, *args):
+    """Run fn(*args) in a background thread. An exception goes to the log."""
+    def work():
+        try:
+            fn(*args)
+        except Exception:
+            log.exception("background job %s failed", getattr(fn, "__name__", fn))
+    threading.Thread(target=work, daemon=True).start()
+
+
+def sync_invites_later(raw, recipients):
+    """Sync the calendar invitations of the recipients in the background, for those with the invite channel.
+
+    - Give the old and the new record, so a removed channel, feature, module or user gets its cancels at once.
+    """
+    keys = {core.recipient_key(r) for r in recipients if r and uses_invite(r)}
+    cfg = resolved(raw)
+    if keys and cfg["smtp"].get("host") and cfg["smtp"].get("from"):
+        run_later(invites.sync_now, cfg, keys)
 
 
 def new_calendar_token():
@@ -322,6 +371,8 @@ button.danger:hover{background:var(--danger-soft)}
 .muted{color:var(--muted);font-size:.9rem}
 .inline{display:inline}
 .tabs{margin:0 0 1rem}
+.perm{margin:0 0 .8rem}.perm>label{font-weight:700}.perm-f{margin:.2rem 0 0 1.7rem}
+.perm:has(>label input:not(:checked))>.perm-f{display:none}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:1rem;margin:0 0 1.2rem}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);padding:.9rem 1.1rem}
 .card h3{margin:0 0 .4rem}
@@ -434,7 +485,7 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
              ("kontakt", "Kontakt", contact, "")]
     perms = allowed_html(cfg, r) if admin_view else ""
     if perms:
-        items.insert(0, ("povolenia", "Povolenia", perms, "ok" if any((r.get("allowed") or {}).values()) else "off"))
+        items.insert(0, ("povolenia", "Povolenia", perms, "ok" if has_permissions(r, cfg) else "off"))
     cal = calendar_html(ident, raw, r, admin_view)
     if cal:
         items.append(("kalendar", "Kalendár", cal, ""))
@@ -574,6 +625,8 @@ def recipient_from_form(form, old, cfg, admin_view, admin=False):
         for key, sub in subs.items():
             if key in MODULES and MODULES[key].features(cfg["modules"][key]):
                 allowed[key] = sorted(set(allowed.get(key, [])) | set(sub))
+            elif key in MODULES:
+                allowed.setdefault(key, [])
         r["allowed"] = allowed
     return r
 
@@ -637,6 +690,8 @@ def save_recipient(ident, form, test_only=False):
             old = own or {"id": uuid.uuid4().hex[:12], "username": ident.user}
         r = recipient_from_form(form, old, cfg, admin_view, ident.admin)
         errors = core.recipient_errors(r, cfg, "Formulár")
+        if admin_view:
+            errors += allowed_errors(r["allowed"], cfg)
         if admin_view and r.get("username"):
             other = find(raw, username=r["username"])
             if other and other.get("id") != r.get("id"):
@@ -657,6 +712,7 @@ def save_recipient(ident, form, test_only=False):
             raw["recipients"].append(r)
         write_raw(raw)
     log.info("recipient saved by=%s id=%s email=%s", ident.user, r["id"], r["email"])
+    sync_invites_later(raw, [old, r])
     redirect(back, "Nastavenia sú uložené.")
 
 
@@ -691,10 +747,11 @@ def send_test_mail(raw, r):
 
 def view_users(ident, raw, query):
     require_admin(ident)
+    cfg = resolved(raw)
     rows = ""
     for r in sorted(raw["recipients"], key=lambda x: (x.get("username") or "~", x.get("email", ""))):
         subs = "; ".join(MODULES[k].summary(s) for k, s in r.get("subscriptions", {}).items() if k in MODULES)
-        if not any((r.get("allowed") or {}).values()):
+        if not has_permissions(r, cfg):
             subs = (subs + " " if subs else "") + "(bez povolení)"
         rows += f"""<tr><td data-label="Login">{esc(r.get("username", "–"))}</td><td data-label="E-mail">{esc(r.get("email"))}</td>
 <td data-label="Meno">{esc(r.get("name", ""))}</td><td data-label="Odber">{esc(subs)}</td><td data-label="Aktívny">{"áno" if r.get("enabled", True) else "nie"}</td>
@@ -708,7 +765,7 @@ def view_users(ident, raw, query):
 <label>Login v Authelia (nepovinné)<br><input type="text" name="username"></label>
 <label>E-mail<br><input type="email" name="email" required></label>
 <label>Meno<br><input type="text" name="name"></label>
-</fieldset>{allowed_html(resolved(raw), {}, "Moduly a funkcionality")}<div class="actions"><button type="submit">Pridať</button></div></form>"""
+</fieldset>{allowed_html(cfg, {}, "Moduly a funkcionality")}<div class="actions"><button type="submit">Pridať</button></div></form>"""
     return page(ident, "Používatelia", body, query.get("msg", ""))
 
 
@@ -723,7 +780,7 @@ def add_user(ident, form):
              "allowed": allowed_from_form(form, cfg)}
         if username:
             r["username"] = username
-        errors = core.recipient_errors(r, cfg, "Nový používateľ")
+        errors = core.recipient_errors(r, cfg, "Nový používateľ") + allowed_errors(r["allowed"], cfg)
         if username and find(raw, username=username):
             errors.append(f"Login {username} už existuje.")
         if errors:
@@ -731,7 +788,7 @@ def add_user(ident, form):
         raw["recipients"].append(r)
         write_raw(raw)
     log.info("recipient added by=%s id=%s email=%s", ident.user, r["id"], r["email"])
-    if any(r["allowed"].values()):
+    if has_permissions(r, cfg):
         redirect(f"/admin/user?id={r['id']}&tab=odbery", "Používateľ je pridaný. Nastavte mu odber.")
     redirect(f"/admin/user?id={r['id']}&tab=povolenia", "Používateľ je pridaný. Povoľte mu moduly a funkcionality.")
 
@@ -746,6 +803,7 @@ def delete_user(ident, form):
         raw["recipients"].remove(r)
         write_raw(raw)
     log.info("recipient deleted by=%s id=%s email=%s", ident.user, r["id"], r.get("email"))
+    sync_invites_later(raw, [r])
     redirect("/admin/users", f"Používateľ {r.get('email')} je zmazaný.")
 
 
@@ -868,6 +926,7 @@ def save_settings(ident, form):
             raw.setdefault("kuma", {})["push_url"] = ""
         write_raw(raw)
     log.info("settings saved by=%s", ident.user)
+    sync_invites_later(raw, raw["recipients"])
     redirect(with_tab("/admin/settings", form.get("tab_settings")), "Nastavenia sú uložené.")
 
 

@@ -21,11 +21,13 @@
 - Každá funkcionalita má vlastné nastavenia v `modules.<modul>.features.<funkcionalita>`.
 - Admin zapne alebo vypne funkcionalitu pre všetkých v nastaveniach modulu.
 - Admin vyberie moduly a funkcionality už pri pridaní používateľa, neskôr ich zmení v tabe Povolenia.
+- Povolenie má dve úrovne: zaškrtávacie pole modulu a pod ním funkcionality modulu.
+- Modul s funkcionalitami potrebuje aspoň jednu povolenú funkcionalitu. Zrušené pole modulu zruší všetky jeho funkcionality.
 - Nastavenia odberu funkcionality sa zobrazia až po uložení povolenia, aj adminovi v detaile používateľa.
 - Používateľ vidí a odoberá iba povolené funkcionality. Nepovolenú funkcionalitu nevidí vôbec, bez povolenia nevidí ani modul.
-- Keď admin povolenie zruší, aplikácia pri uložení zmaže aj odber tejto funkcionality.
+- Keď admin povolenie modulu alebo funkcionality zruší, aplikácia pri uložení zmaže aj jeho odber.
 - Admin má pre svoj vlastný odber všetky zapnuté funkcionality.
-- Modul bez funkcionalít vidí každý používateľ.
+- Modul bez funkcionalít vidí iba používateľ, ktorému ho admin povolí (`recipients[].allowed.<modul> = []`).
 - Starší `config.json` (odpad iba pre Chorvátsky Grob) prevedie aplikácia sama a existujúcim odberateľom povolí Chorvátsky Grob.
 
 ## Súbory
@@ -134,6 +136,8 @@ access_control:
 - Zrušený termín pošle zrušenie (`METHOD:CANCEL`). Kalendár udalosť zmaže.
 - Zrušenie dostanú aj budúce udalosti príjemcu, ktorý zruší tento spôsob, stratí povolenie, je vypnutý alebo zmazaný.
 - Pri zmene e-mailu dostane stará adresa zrušenie a nová adresa pozvánky.
+- Web UI spustí synchronizáciu pozvánok na pozadí hneď po uložení odberu, zmazaní používateľa a uložení nastavení.
+  Zrušenie a nové pozvánky tak nečakajú na hodinový beh. Synchronizácia čaká na zámok hodinového behu.
 - Jedna pozvánka je jeden e-mail. Po zapnutí príde naraz pozvánka na každú udalosť v najbližších 60 dňoch.
 - Organizátor pozvánky je adresa odosielateľa zo SMTP (`From`).
 - Google pridá pozvánku sám podľa nastavenia „Pridávať pozvánky do kalendára“ (Nastavenia → Nastavenia udalostí).

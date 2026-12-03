@@ -459,3 +459,49 @@ class SyncTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SyncOnlyAndNowTests(unittest.TestCase):
+    def test_only_limits_the_sync_to_the_given_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_invite_cfg(d)
+            add_recipient(cfg, "eva@example.com", dict(DEFAULT_SUB), rid="eva")
+            mailer, state = FakeMailer(), {}
+            invites.sync(cfg, state, mailer, NOW, only={"eva"})
+        self.assertEqual(set(state["invites"]), {"eva"})
+        self.assertTrue(mailer.calls)
+        self.assertEqual({c[0] for c in mailer.calls}, {"eva@example.com"})
+
+    def test_only_cancels_for_a_deleted_recipient(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_invite_cfg(d)
+            state, mailer = {}, FakeMailer()
+            invites.sync(cfg, state, mailer, NOW)
+            cfg["recipients"] = []
+            mailer2 = FakeMailer()
+            ok, notes = invites.sync(cfg, state, mailer2, NOW, only={"jan"})
+        self.assertTrue(ok)
+        self.assertTrue(mailer2.calls)
+        self.assertTrue(all(c[4][0] == "CANCEL" for c in mailer2.calls))
+        self.assertTrue(all(e["status"] == "cancelled" for e in state["invites"]["jan"]["events"].values()))
+
+    def test_sync_now_takes_the_lock_and_saves_the_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_invite_cfg(d)
+            mailer = FakeMailer()
+            with mock.patch.object(invites.core, "Mailer", return_value=mailer), \
+                    mock.patch.object(invites.core, "Lock", wraps=invites.core.Lock) as lock:
+                ok, notes = invites.sync_now(cfg, ["jan"], NOW)
+            state = core.load_json(cfg["state_file"])
+        self.assertTrue(ok)
+        lock.assert_called_once_with(cfg["state_file"] + ".lock", wait=True)
+        self.assertIn("jan", state["invites"])
+        self.assertTrue(notes[0].endswith("0 cancelled"))
+
+    def test_sync_now_without_now_uses_the_current_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_invite_cfg(d)
+            with mock.patch.object(invites.core, "Mailer", return_value=FakeMailer()):
+                ok, _ = invites.sync_now(cfg, ["nobody"])
+            self.assertTrue(ok)
+            self.assertEqual(core.load_json(cfg["state_file"]), {"invites": {}})

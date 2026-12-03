@@ -5,6 +5,7 @@
 - An event that is no longer in the schedule gets a cancel (CANCEL), so the calendar deletes it.
 - A recipient without the channel, without the permission, disabled or deleted gets a cancel for every future event.
 - A failed mail changes nothing in the state, so the next run tries it again.
+- The web UI calls sync_now in the background after a change, so a cancel does not wait for the hourly run.
 """
 
 import datetime as dt
@@ -74,13 +75,18 @@ def cancel_future(mailer, rec, organizer, now, only=None):
     return count, ok
 
 
-def sync(cfg, state, mailer, now):
-    """Bring the invitations of every recipient in line with the schedule. Return (ok, [notes])."""
+def sync(cfg, state, mailer, now, only=None):
+    """Bring the invitations of every recipient in line with the schedule. Return (ok, [notes]).
+
+    - only is a set of recipient keys. Without it the sync takes every recipient.
+    """
     organizer = parseaddr(cfg["smtp"].get("from") or "")[1] or cfg["admin_email"]
     store = state.setdefault("invites", {})
     current = {core.recipient_key(r): r for r in cfg.get("recipients", [])}
     ok, sent, updated, cancelled = True, 0, 0, 0
     for key in sorted(set(store) | set(current)):
+        if only is not None and key not in only:
+            continue
         r = current.get(key)
         wanted = wanted_events(cfg, r, now) if r else {}
         rec = store.get(key) or {"email": r["email"] if r else "", "events": {}}
@@ -121,3 +127,18 @@ def sync(cfg, state, mailer, now):
     if sent or updated or cancelled:
         log.info("invites: %d new, %d changed, %d cancelled", sent, updated, cancelled)
     return ok, [f"{sent} new, {updated} changed, {cancelled} cancelled"]
+
+
+def sync_now(cfg, keys, now=None):
+    """Sync the invitations of some recipients at once and save the state. Return (ok, [notes]).
+
+    - The function waits for the lock of the hourly run, so the two never write state.json together.
+    """
+    from zoneinfo import ZoneInfo
+    now = now or dt.datetime.now(ZoneInfo(cfg.get("timezone", "Europe/Bratislava")))
+    with core.Lock(cfg["state_file"] + ".lock", wait=True):
+        state = core.load_json_or_empty(cfg["state_file"])
+        ok, notes = sync(cfg, state, core.Mailer(cfg), now, only=set(keys))
+        core.save_json(cfg["state_file"], state)
+    log.info("invites sync after a change: %s", ", ".join(notes))
+    return ok, notes

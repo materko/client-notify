@@ -735,3 +735,45 @@ class ModuleBaseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModuleAllowedTests(unittest.TestCase):
+    class Plain(core.Module):
+        key = "plain"
+
+    class WithFeatures(core.Module):
+        key = "feat"
+
+        def features(self, settings):
+            return [("a", "A", True)]
+
+    def test_module_with_features_needs_an_allowed_feature(self):
+        m = self.WithFeatures()
+        self.assertTrue(core.module_allowed({"allowed": {"feat": ["a"]}}, "feat", m, {}))
+        self.assertFalse(core.module_allowed({"allowed": {"feat": []}}, "feat", m, {}))
+        self.assertFalse(core.module_allowed({}, "feat", m, {}))
+
+    def test_module_without_features_needs_its_key(self):
+        m = self.Plain()
+        self.assertTrue(core.module_allowed({"allowed": {"plain": []}}, "plain", m, {}))
+        self.assertFalse(core.module_allowed({"allowed": {}}, "plain", m, {}))
+
+    def test_subscribers_of_a_module_without_features_need_the_permission(self):
+        m = self.Plain()
+        cfg = {"modules": {"plain": {}}, "recipients": [
+            {"email": "a@b.cd", "subscriptions": {"plain": {}}, "allowed": {"plain": []}},
+            {"email": "c@d.ef", "subscriptions": {"plain": {}}}]}
+        with mock.patch.dict("notifier.modules.MODULES", {"plain": m}):
+            subs = core.subscribers(cfg, "plain")
+        self.assertEqual([r["email"] for r, _ in subs], ["a@b.cd"])
+
+    def test_calendar_events_skip_a_module_without_permission(self):
+        m = self.Plain()
+        ev = {"uid": "u", "start": dt.datetime(2026, 12, 2, tzinfo=TZ), "minutes": 1, "summary": "S"}
+        cfg = {"modules": {"plain": {}}}
+        with mock.patch.dict("notifier.modules.MODULES", {"plain": m}, clear=True), \
+                mock.patch.object(m, "calendar_events", return_value=[ev]):
+            r = {"id": "x", "subscriptions": {"plain": {}}}
+            self.assertEqual(core.recipient_calendar_events(cfg, r, dt.datetime.now(TZ), "invite"), [])
+            r["allowed"] = {"plain": []}
+            self.assertEqual(len(core.recipient_calendar_events(cfg, r, dt.datetime.now(TZ), "invite")), 1)
