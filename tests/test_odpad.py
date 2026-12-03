@@ -1276,6 +1276,64 @@ class CheckMissedTests(unittest.TestCase):
         self.assertIn("eva@example.com", body)
         self.assertIn("06:00", body)
 
+    def test_push_subscriber_missed_reported_with_mobil_suffix(self):
+        cfg = self._cfg_with_sub("eva@example.com",
+                                  {"types": ["plast"], "reminders": [{"days_before": 1, "at": "18:00"}],
+                                   "channels": ["push"]})
+        cfg["recipients"][0]["push_topic"] = "cn-x"
+        mailer = FakeMailer()
+        state = {}
+        sched = odpad.load_schedule(cfg["modules"]["odpad"]["features"]["chorvatsky_grob"])
+        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 1, 10, 0, tzinfo=TZ), mailer)
+        odpad.check_missed(ctx, self.cal, sched)  # first run: last_run_at only
+        # plast collection 2026-12-11; the push for it failed and is still unresolved
+        due_ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 10, 18, 5, tzinfo=TZ), mailer)
+        due = odpad.due_reminders(due_ctx, self.cal, sched, due_ctx.push_subscribers, "|push", "push_topic")
+        key = due["cn-x"][0]["key"]
+        self.assertTrue(key.endswith("|push"))
+        due_ctx.state.setdefault("send_errors", {})[key] = "odoslanie zlyhalo: ntfy 500 Internal Server Error"
+        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 20, 9, 0, tzinfo=TZ), mailer)
+        missed = odpad.check_missed(ctx, self.cal, sched)
+        self.assertEqual(missed, 1)
+        body = mailer.sent[0][2]
+        self.assertIn("eva@example.com <eva@example.com> (mobil)", body)
+        self.assertIn("odoslanie zlyhalo: ntfy 500 Internal Server Error", body)
+
+    def test_push_key_already_sent_is_not_reported(self):
+        cfg = self._cfg_with_sub("eva@example.com",
+                                  {"types": ["plast"], "reminders": [{"days_before": 1, "at": "18:00"}],
+                                   "channels": ["push"]})
+        cfg["recipients"][0]["push_topic"] = "cn-x"
+        mailer = FakeMailer()
+        state = {}
+        sched = odpad.load_schedule(cfg["modules"]["odpad"]["features"]["chorvatsky_grob"])
+        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 1, 10, 0, tzinfo=TZ), mailer)
+        odpad.check_missed(ctx, self.cal, sched)
+        due_ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 10, 18, 5, tzinfo=TZ), mailer)
+        due = odpad.due_reminders(due_ctx, self.cal, sched, due_ctx.push_subscribers, "|push", "push_topic")
+        key = due["cn-x"][0]["key"]
+        due_ctx.state.setdefault("sent", {})[key] = dt.datetime(2026, 12, 10, 18, 5, tzinfo=TZ).isoformat()
+        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 20, 9, 0, tzinfo=TZ), mailer)
+        missed = odpad.check_missed(ctx, self.cal, sched)
+        self.assertEqual(missed, 0)
+        self.assertEqual(mailer.sent, [])
+
+    def test_ctx_without_push_subscribers_still_works(self):
+        """getattr(ctx, "push_subscribers", []) must not crash a ctx that lacks the attribute."""
+        cfg = self._cfg_with_sub("eva@example.com",
+                                  {"types": ["plast"], "reminders": [{"days_before": 1, "at": "18:00"}]})
+        mailer = FakeMailer()
+        state = {}
+        sched = odpad.load_schedule(cfg["modules"]["odpad"]["features"]["chorvatsky_grob"])
+        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 1, 10, 0, tzinfo=TZ), mailer)
+        del ctx.push_subscribers
+        odpad.check_missed(ctx, self.cal, sched)
+        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 20, 9, 0, tzinfo=TZ), mailer)
+        del ctx.push_subscribers
+        missed = odpad.check_missed(ctx, self.cal, sched)
+        self.assertEqual(missed, 1)
+        self.assertIn(odpad.NO_RUN_REASON, mailer.sent[0][2])
+
 
 class FmtTsTests(unittest.TestCase):
     def test_empty_is_dash(self):
@@ -1570,6 +1628,48 @@ class RunFeatureTests(unittest.TestCase):
         ctx.pusher = FakePusher()
         ok, notes = odpad.run_feature(ctx)
         self.assertFalse(any("push(es)" in n for n in notes))
+
+    def test_push_failure_stores_send_errors_with_push_suffix(self):
+        ctx = self._push_ctx()
+        ctx.pusher.fail = True
+        odpad.run_feature(ctx)
+        self.assertTrue(any(k.endswith("|push") for k in ctx.state["send_errors"]))
+
+    def test_first_push_failure_sends_one_admin_mail(self):
+        ctx = self._push_ctx()
+        ctx.pusher.fail = True
+        odpad.run_feature(ctx)
+        self.assertEqual(len(ctx.mailer.sent), 1)
+        to, subject, body = ctx.mailer.sent[0]
+        self.assertEqual(to, ctx.admin_email)
+        self.assertEqual(subject, f"[{core.APP_NAME}] Odpad Chorvátsky Grob: notifikácia do mobilu zlyhala")
+        self.assertIn("jan@example.com", body)
+
+    def test_repeated_push_failure_for_same_reminder_sends_no_new_admin_mail(self):
+        ctx = self._push_ctx()
+        ctx.pusher.fail = True
+        odpad.run_feature(ctx)  # first failure: one admin mail
+        self.assertEqual(len(ctx.mailer.sent), 1)
+        odpad.run_feature(ctx)  # same reminder still failing: no second admin mail
+        self.assertEqual(len(ctx.mailer.sent), 1)
+
+    def test_successful_push_removes_send_errors_key(self):
+        ctx = self._push_ctx()
+        ctx.pusher.fail = True
+        odpad.run_feature(ctx)
+        key = next(k for k in ctx.state["send_errors"] if k.endswith("|push"))
+        ctx.pusher.fail = False
+        odpad.run_feature(ctx)
+        self.assertNotIn(key, ctx.state["send_errors"])
+
+    def test_admin_mail_failure_for_push_adds_note_and_logs(self):
+        ctx = self._push_ctx()
+        ctx.pusher.fail = True
+        ctx.mailer.fail = True  # the admin mail itself (sent through the same mailer) also fails
+        with self.assertLogs(odpad.log, level="ERROR") as cm:
+            ok, notes = odpad.run_feature(ctx)
+        self.assertIn("push-failure mail failed", notes)
+        self.assertTrue(any("push-failure mail failed" in m for m in cm.output))
 
 
 class FeatureUpcomingTests(unittest.TestCase):
