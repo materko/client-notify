@@ -431,6 +431,7 @@ button.danger:hover{background:var(--danger-soft)}
 .muted{color:var(--muted);font-size:.9rem}
 .inline{display:inline}
 .tabs{margin:0 0 1rem}
+details.add{margin:0 0 1.2rem}details.add>summary{list-style:none;cursor:pointer;width:max-content}details.add>summary::-webkit-details-marker{display:none}details[open].add>summary{margin-bottom:1rem}.add-act{margin:0 0 .5rem}
 .ok{color:var(--brand);font-weight:600}.bad{color:#b91c1c;font-weight:600}
 .field-act{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem .8rem;margin:-.3rem 0 1rem}
 .perm{margin:0 0 .8rem}.perm>label{font-weight:700}.perm-f{margin:.2rem 0 0 1.7rem}
@@ -860,14 +861,16 @@ def view_users(ident, raw, query):
 <td data-label=""><div class="row-actions"><a class="btn secondary" href="/admin/user?id={esc(r["id"])}">Upraviť</a>
 <form class="inline" method="post" action="/admin/users/delete" onsubmit="return confirm('Zmazať {esc(r.get("email"))}?')">
 {hidden("csrf", csrf_token(ident.user))}{hidden("id", r["id"])}<button type="submit" class="danger">Zmazať</button></form></div></td></tr>"""
-    body = f"""<div class="table-wrap"><table class="list"><tr class="head"><th>Login</th><th>E-mail</th><th>Meno</th><th>Odber</th><th>Aktívny</th><th></th></tr>
-{rows or '<tr><td colspan="6" class="muted">Žiadni používatelia.</td></tr>'}</table></div>
-<h2>Pridať používateľa</h2>
+    add_open = " open" if not raw["recipients"] else ""  # without users the form is open at once
+    body = f"""<details class="add"{add_open}><summary class="btn">+ Pridať používateľa</summary>
 <form method="post" action="/admin/users/add">{hidden("csrf", csrf_token(ident.user))}<fieldset><legend>Nový používateľ</legend>
 <label>Login v Authelia (nepovinné)<br><input type="text" name="username"></label>
 <label>E-mail<br><input type="email" name="email" required></label>
 <label>Meno<br><input type="text" name="name"></label>
-</fieldset>{allowed_html(cfg, {}, "Moduly a funkcionality")}<div class="actions"><button type="submit">Pridať</button></div></form>"""
+</fieldset>{allowed_html(cfg, {}, "Moduly a funkcionality")}<div class="add-act"><button type="submit">Pridať</button></div></form>
+</details>
+<div class="table-wrap"><table class="list"><tr class="head"><th>Login</th><th>E-mail</th><th>Meno</th><th>Odber</th><th>Aktívny</th><th></th></tr>
+{rows or '<tr><td colspan="6" class="muted">Žiadni používatelia.</td></tr>'}</table></div>"""
     return page(ident, "Používatelia", body, query.get("msg", ""))
 
 
