@@ -1,0 +1,482 @@
+"""Unit tests for notifier/core.py.
+
+- Every public function, and every method of Lock, Mailer, RunContext and Module, has a test.
+- No network call and no real SMTP happen: http_get and smtplib are mocked.
+- Every file write happens inside a tempfile.TemporaryDirectory.
+"""
+
+import datetime as dt
+import json
+import logging
+import os
+import tempfile
+import unittest
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+from notifier import core
+from tests._helpers import base_raw_config, write_config
+
+TZ = ZoneInfo("Europe/Bratislava")
+
+
+# --------------------------------------------------------------------- texts
+
+class TextHelpersTests(unittest.TestCase):
+    def test_fmt_date(self):
+        d = dt.date(2026, 12, 10)  # Thursday
+        self.assertEqual(core.fmt_date(d), "štvrtok 10.12.2026")
+
+    def test_when_words_today_tomorrow_day_after(self):
+        today = dt.date(2026, 12, 10)
+        self.assertEqual(core.when_words(today, today), "dnes")
+        self.assertEqual(core.when_words(today + dt.timedelta(days=1), today), "zajtra")
+        self.assertEqual(core.when_words(today + dt.timedelta(days=2), today), "pozajtra")
+
+    def test_when_words_other_n(self):
+        today = dt.date(2026, 12, 10)
+        self.assertEqual(core.when_words(today + dt.timedelta(days=5), today), "o 5 dní")
+
+    def test_valid_email(self):
+        self.assertTrue(core.valid_email("a@b.cd"))
+        self.assertFalse(core.valid_email("not-an-email"))
+        self.assertFalse(core.valid_email(""))
+        self.assertFalse(core.valid_email(None))
+
+
+# --------------------------------------------------------------------- files
+
+class FileHelpersTests(unittest.TestCase):
+    def test_load_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"a": 1}, f)
+            self.assertEqual(core.load_json(path), {"a": 1})
+
+    def test_load_json_or_empty_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(core.load_json_or_empty(os.path.join(d, "missing.json")), {})
+
+    def test_load_json_or_empty_existing(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"b": 2}, f)
+            self.assertEqual(core.load_json_or_empty(path), {"b": 2})
+
+    def test_save_json_round_trip_and_atomic(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sub", "state.json")
+            core.save_json(path, {"z": [1, 2, "á"]})
+            self.assertEqual(core.load_json(path), {"z": [1, 2, "á"]})
+            # no leftover temp file from the atomic replace
+            leftovers = [n for n in os.listdir(os.path.dirname(path)) if n.startswith(".tmp-")]
+            self.assertEqual(leftovers, [])
+
+    def test_resolve_absolute_and_relative_and_falsy(self):
+        base = os.path.join(tempfile.gettempdir(), "base")
+        self.assertEqual(core.resolve(base, ""), "")
+        self.assertIsNone(core.resolve(base, None))
+        self.assertEqual(core.resolve(base, "sub/file"), os.path.join(base, "sub/file"))
+        abspath = os.path.abspath(os.path.join(tempfile.gettempdir(), "abs", "file"))
+        self.assertEqual(core.resolve(base, abspath), abspath)
+
+
+class LockTests(unittest.TestCase):
+    def test_lock_is_a_noop_on_windows(self):
+        """On Windows core.fcntl is None (see the top of core.py): the lock does nothing."""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.lock")
+            with core.Lock(path) as lock:
+                self.assertIsNotNone(lock)
+            # no lock file is created because fcntl is None
+            self.assertFalse(os.path.exists(path))
+
+    def test_lock_acquires_with_fake_fcntl(self):
+        """Simulate a POSIX system to exercise the real flock() path."""
+        fake_fcntl = mock.Mock(LOCK_EX=1, LOCK_NB=2)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "sub", "x.lock")
+            with mock.patch.object(core, "fcntl", fake_fcntl):
+                with core.Lock(path, wait=False) as lock:
+                    self.assertTrue(os.path.exists(path))
+            fake_fcntl.flock.assert_called_once_with(lock.f, 1 | 2)
+
+    def test_lock_wait_true_uses_lock_ex_only(self):
+        fake_fcntl = mock.Mock(LOCK_EX=1, LOCK_NB=2)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.lock")
+            with mock.patch.object(core, "fcntl", fake_fcntl):
+                with core.Lock(path, wait=True) as lock:
+                    pass
+            fake_fcntl.flock.assert_called_once_with(lock.f, 1 | 0)
+
+    def test_lock_blocking_raises_system_exit(self):
+        fake_fcntl = mock.Mock(LOCK_EX=1, LOCK_NB=2)
+        fake_fcntl.flock.side_effect = BlockingIOError()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.lock")
+            lock = core.Lock(path, wait=False)
+            with mock.patch.object(core, "fcntl", fake_fcntl):
+                with self.assertRaises(SystemExit):
+                    lock.__enter__()
+            lock.f.close()  # __enter__ raised, so __exit__ never ran: close it here
+
+
+# ------------------------------------------------------------------- config
+
+class ConfigTests(unittest.TestCase):
+    def test_default_config_has_odpad_module(self):
+        cfg = core.default_config()
+        self.assertEqual(cfg["admin_email"], "")
+        self.assertIn("odpad", cfg["modules"])
+        self.assertEqual(cfg["recipients"], [])
+
+    def test_load_config_resolves_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = write_config(d)
+            cfg = core.load_config(path)
+            self.assertEqual(cfg["_base_dir"], d)
+            self.assertTrue(os.path.isabs(cfg["state_file"]))
+            self.assertTrue(os.path.isabs(cfg["smtp"]["password_file"]))
+
+    def test_resolve_config_fills_module_defaults_and_recipient_subscriptions(self):
+        raw = {"recipients": [{"email": "a@b.cd"}]}
+        cfg = core.resolve_config(raw, os.path.join(tempfile.gettempdir(), "base"))
+        self.assertIn("odpad", cfg["modules"])
+        self.assertTrue(os.path.isabs(cfg["modules"]["odpad"]["calendar_file"]))
+        self.assertTrue(os.path.isabs(cfg["modules"]["odpad"]["sheets"]["cache_file"]))
+        self.assertEqual(cfg["recipients"][0]["subscriptions"], {})
+
+    def test_resolve_config_does_not_mutate_input(self):
+        raw = {"recipients": []}
+        core.resolve_config(raw, "/base")
+        self.assertNotIn("_base_dir", raw)
+
+    def test_check_reminders_missing(self):
+        errors = []
+        core.check_reminders("who", [], errors)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("who", errors[0])
+
+    def test_check_reminders_valid(self):
+        errors = []
+        core.check_reminders("who", [{"days_before": 1, "at": "18:00"}], errors)
+        self.assertEqual(errors, [])
+
+    def test_check_reminders_invalid_days_before(self):
+        errors = []
+        core.check_reminders("who", [{"days_before": "x", "at": "18:00"}], errors)
+        self.assertEqual(len(errors), 1)
+
+    def test_check_reminders_invalid_time(self):
+        errors = []
+        core.check_reminders("who", [{"days_before": 1, "at": "not-a-time"}], errors)
+        self.assertEqual(len(errors), 1)
+
+    def test_recipient_errors_bad_email(self):
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        errors = core.recipient_errors({"email": "bad", "subscriptions": {}}, cfg)
+        self.assertTrue(any("e-mail" in e for e in errors))
+
+    def test_recipient_errors_unknown_module(self):
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        errors = core.recipient_errors(
+            {"email": "a@b.cd", "subscriptions": {"nope": {}}}, cfg)
+        self.assertTrue(any("neznámy modul" in e for e in errors))
+
+    def test_recipient_errors_delegates_to_module(self):
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        r = cfg["recipients"][0]
+        self.assertEqual(core.recipient_errors(r, cfg), [])
+
+    def test_validate_missing_admin_email(self):
+        cfg = core.resolve_config({"recipients": []}, tempfile.gettempdir())
+        with self.assertRaises(SystemExit):
+            core.validate(cfg)
+
+    def test_validate_ok(self):
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        core.validate(cfg)  # must not raise
+
+    def test_setup_logging_sets_level_and_handler(self):
+        cfg = {"logging": {"level": "WARNING", "syslog": False, "file": ""}}
+        before = list(core.log.handlers)
+        try:
+            core.setup_logging(cfg)
+            self.assertEqual(core.log.level, logging.WARNING)
+        finally:
+            core.log.handlers[:] = before
+
+    def test_setup_logging_file_handler(self):
+        with tempfile.TemporaryDirectory() as d:
+            logfile = os.path.join(d, "sub", "app.log")
+            cfg = {"logging": {"level": "INFO", "syslog": False, "file": logfile}}
+            before = list(core.log.handlers)
+            try:
+                core.setup_logging(cfg)
+                self.assertTrue(os.path.exists(logfile))
+            finally:
+                for h in core.log.handlers:
+                    if h not in before:
+                        h.close()
+                core.log.handlers[:] = before
+
+    def test_subscribers_filters_enabled_and_key(self):
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        subs = core.subscribers(cfg, "odpad")
+        self.assertEqual(len(subs), 1)
+        self.assertEqual(subs[0][0]["email"], "jan@example.com")
+        self.assertEqual(core.subscribers(cfg, "other"), [])
+
+    def test_subscribers_excludes_disabled_recipient(self):
+        raw = base_raw_config()
+        raw["recipients"][0]["enabled"] = False
+        cfg = core.resolve_config(raw, tempfile.gettempdir())
+        self.assertEqual(core.subscribers(cfg, "odpad"), [])
+
+    def test_recipient_key_prefers_id(self):
+        self.assertEqual(core.recipient_key({"id": "x", "email": "a@b.cd"}), "x")
+        self.assertEqual(core.recipient_key({"email": "a@b.cd"}), "a@b.cd")
+
+
+# ---------------------------------------------------------------- schedules
+
+class ScheduleHelperTests(unittest.TestCase):
+    def test_is_due_no_last(self):
+        self.assertTrue(core.is_due(None, dt.datetime.now(TZ), dt.timedelta(days=1)))
+
+    def test_is_due_invalid_iso(self):
+        self.assertTrue(core.is_due("not-a-date", dt.datetime.now(TZ), dt.timedelta(days=1)))
+
+    def test_is_due_recent(self):
+        now = dt.datetime(2026, 12, 10, 12, 0, tzinfo=TZ)
+        last = (now - dt.timedelta(hours=1)).isoformat()
+        self.assertFalse(core.is_due(last, now, dt.timedelta(days=1)))
+
+    def test_is_due_old_enough(self):
+        now = dt.datetime(2026, 12, 10, 12, 0, tzinfo=TZ)
+        last = (now - dt.timedelta(days=2)).isoformat()
+        self.assertTrue(core.is_due(last, now, dt.timedelta(days=1)))
+
+    def test_is_due_tolerance_of_ten_minutes(self):
+        now = dt.datetime(2026, 12, 10, 12, 0, tzinfo=TZ)
+        last = (now - dt.timedelta(days=1) + dt.timedelta(minutes=5)).isoformat()
+        self.assertTrue(core.is_due(last, now, dt.timedelta(days=1)))
+
+    def test_is_due_naive_last_gets_now_tzinfo(self):
+        now = dt.datetime(2026, 12, 10, 12, 0, tzinfo=TZ)
+        last_naive = (now - dt.timedelta(hours=1)).replace(tzinfo=None).isoformat()
+        self.assertFalse(core.is_due(last_naive, now, dt.timedelta(days=1)))
+
+    def test_sorted_reminders_order(self):
+        rems = [{"days_before": 1, "at": "18:00"}, {"days_before": 3, "at": "08:00"},
+                {"days_before": 1, "at": "08:00"}]
+        out = core.sorted_reminders(rems)
+        self.assertEqual([(r["days_before"], r["at"]) for r in out],
+                         [(3, "08:00"), (1, "08:00"), (1, "18:00")])
+
+    def test_last_reminder_before(self):
+        rems = core.sorted_reminders([{"days_before": 1, "at": "08:00"}, {"days_before": 0, "at": "18:00"}])
+        d = dt.date(2026, 12, 10)
+        # before the first reminder: nothing due
+        moment = dt.datetime(2026, 12, 8, 23, 0, tzinfo=TZ)
+        self.assertIsNone(core.last_reminder_before(d, rems, moment))
+        # after the 1-day-before reminder, before the day-of reminder
+        moment = dt.datetime(2026, 12, 9, 9, 0, tzinfo=TZ)
+        self.assertEqual(core.last_reminder_before(d, rems, moment), 0)
+        # after both reminders: the later row wins
+        moment = dt.datetime(2026, 12, 10, 18, 0, tzinfo=TZ)
+        self.assertEqual(core.last_reminder_before(d, rems, moment), 1)
+
+    def test_due_reminder_before_deadline(self):
+        rems = core.sorted_reminders([{"days_before": 1, "at": "08:00"}])
+        d = dt.date(2026, 12, 10)
+        deadline = dt.datetime(2026, 12, 10, 5, 0, tzinfo=TZ)
+        now = dt.datetime(2026, 12, 9, 9, 0, tzinfo=TZ)
+        self.assertEqual(core.due_reminder(d, rems, now, deadline), 0)
+
+    def test_due_reminder_at_or_after_deadline_is_none(self):
+        rems = core.sorted_reminders([{"days_before": 1, "at": "08:00"}])
+        d = dt.date(2026, 12, 10)
+        deadline = dt.datetime(2026, 12, 10, 5, 0, tzinfo=TZ)
+        self.assertIsNone(core.due_reminder(d, rems, deadline, deadline))
+        self.assertIsNone(core.due_reminder(d, rems, deadline + dt.timedelta(hours=1), deadline))
+
+
+# --------------------------------------------------------------------- http
+
+class HttpTests(unittest.TestCase):
+    def test_http_get_sets_user_agent_and_returns_body(self):
+        fake_resp = mock.Mock()
+        fake_resp.read.return_value = b"hello"
+        fake_resp.__enter__ = mock.Mock(return_value=fake_resp)
+        fake_resp.__exit__ = mock.Mock(return_value=False)
+        with mock.patch("notifier.core.urllib.request.urlopen", return_value=fake_resp) as urlopen:
+            body = core.http_get("https://example.invalid/x", timeout=5)
+        self.assertEqual(body, b"hello")
+        req = urlopen.call_args[0][0]
+        self.assertEqual(req.get_header("User-agent"), core.USER_AGENT)
+        self.assertEqual(urlopen.call_args[1]["timeout"], 5)
+
+    def test_kuma_push_without_url_does_nothing(self):
+        with mock.patch("notifier.core.http_get") as http_get:
+            core.kuma_push({"kuma": {"push_url": ""}}, True, "ok", 12.3)
+        http_get.assert_not_called()
+
+    def test_kuma_push_builds_query(self):
+        with mock.patch("notifier.core.http_get") as http_get:
+            core.kuma_push({"kuma": {"push_url": "https://kuma.invalid/push/abc"}},
+                           False, "x" * 300, 1234.5)
+        url = http_get.call_args[0][0]
+        self.assertTrue(url.startswith("https://kuma.invalid/push/abc?"))
+        self.assertIn("status=down", url)
+        self.assertIn("ping=1234", url)
+        # the message is cut to 200 characters before being quoted
+        self.assertNotIn("x" * 250, url)
+
+    def test_kuma_push_swallows_errors(self):
+        with mock.patch("notifier.core.http_get", side_effect=OSError("boom")):
+            core.kuma_push({"kuma": {"push_url": "https://kuma.invalid/push/abc"}}, True, "ok", 1)
+        # no exception escapes kuma_push
+
+
+# --------------------------------------------------------------------- mail
+
+class MailerTests(unittest.TestCase):
+    def test_init_stores_smtp_section_and_dry_run(self):
+        cfg = {"smtp": {"from": "a@b.cd"}}
+        m = core.Mailer(cfg, dry_run=True)
+        self.assertEqual(m.cfg, cfg["smtp"])
+        self.assertTrue(m.dry_run)
+
+    def test_password_from_env(self):
+        m = core.Mailer({"smtp": {"password_file": ""}})
+        with mock.patch.dict(os.environ, {"NOTIFIER_SMTP_PASSWORD": "envpw"}):
+            self.assertEqual(m._password(), "envpw")
+
+    def test_password_from_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "pw")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("filepw\n")
+            m = core.Mailer({"smtp": {"password_file": path}})
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("NOTIFIER_SMTP_PASSWORD", None)
+                self.assertEqual(m._password(), "filepw")
+
+    def test_password_fallback_to_inline(self):
+        m = core.Mailer({"smtp": {"password_file": "", "password": "inline"}})
+        os.environ.pop("NOTIFIER_SMTP_PASSWORD", None)
+        self.assertEqual(m._password(), "inline")
+
+    def test_send_dry_run_prints_and_skips_smtp(self):
+        cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid"}}
+        m = core.Mailer(cfg, dry_run=True)
+        with mock.patch("notifier.core.smtplib.SMTP") as smtp_cls:
+            m.send("to@b.cd", "subj", "body")
+        smtp_cls.assert_not_called()
+
+    def test_send_starttls_logs_in_and_sends(self):
+        cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid", "port": 587,
+                        "security": "starttls", "username": "user", "password": "pw"}}
+        m = core.Mailer(cfg)
+        smtp = mock.MagicMock()
+        smtp.__enter__.return_value = smtp
+        with mock.patch("notifier.core.smtplib.SMTP", return_value=smtp) as smtp_cls:
+            m.send("to@b.cd", "subj", "body")
+        smtp_cls.assert_called_once_with("smtp.invalid", 587, timeout=30)
+        smtp.starttls.assert_called_once()
+        smtp.login.assert_called_once_with("user", "pw")
+        smtp.send_message.assert_called_once()
+
+    def test_send_ssl_security_skips_starttls(self):
+        cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid", "port": 465, "security": "ssl"}}
+        m = core.Mailer(cfg)
+        smtp = mock.MagicMock()
+        smtp.__enter__.return_value = smtp
+        with mock.patch("notifier.core.smtplib.SMTP_SSL", return_value=smtp) as smtp_cls:
+            m.send("to@b.cd", "subj", "body")
+        smtp_cls.assert_called_once_with("smtp.invalid", 465, timeout=30)
+        smtp.starttls.assert_not_called()
+        smtp.login.assert_not_called()
+
+    def test_send_security_none_skips_login_without_username(self):
+        cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid", "port": 25, "security": "none"}}
+        m = core.Mailer(cfg)
+        smtp = mock.MagicMock()
+        smtp.__enter__.return_value = smtp
+        with mock.patch("notifier.core.smtplib.SMTP", return_value=smtp):
+            m.send("to@b.cd", "subj", "body")
+        smtp.starttls.assert_not_called()
+        smtp.login.assert_not_called()
+        smtp.send_message.assert_called_once()
+
+
+# ---------------------------------------------------------------- run/module
+
+class RunContextTests(unittest.TestCase):
+    def test_init_builds_subscribers_and_admin_email(self):
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        ctx = core.RunContext(cfg, "odpad", {}, mailer=mock.Mock(), now=dt.datetime.now(TZ),
+                              force=set(), dry_run=False)
+        self.assertEqual(ctx.key, "odpad")
+        self.assertEqual(ctx.admin_email, "admin@example.com")
+        self.assertEqual(len(ctx.subscribers), 1)
+        self.assertEqual(ctx.today, ctx.now.date())
+
+    def test_admin_mail_prefixes_subject(self):
+        mailer = mock.Mock()
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        ctx = core.RunContext(cfg, "odpad", {}, mailer=mailer, now=dt.datetime.now(TZ),
+                              force=set(), dry_run=False)
+        ctx.admin_mail("Subject", "Body")
+        mailer.send.assert_called_once_with("admin@example.com", f"[{core.APP_NAME}] Subject", "Body")
+
+
+class ModuleBaseTests(unittest.TestCase):
+    """The base Module class gives every module a safe no-op default."""
+
+    def setUp(self):
+        self.m = core.Module()
+        self.m.title = "Test"
+
+    def test_default_settings(self):
+        self.assertEqual(self.m.default_settings(), {"enabled": True})
+
+    def test_resolve_settings_is_noop(self):
+        self.assertIsNone(self.m.resolve_settings({}, "/data"))
+
+    def test_subscription_errors_empty(self):
+        self.assertEqual(self.m.subscription_errors({}, {}, "who"), [])
+
+    def test_run_returns_ok_and_no_notes(self):
+        self.assertEqual(self.m.run(None), (True, []))
+
+    def test_upcoming_empty(self):
+        self.assertEqual(self.m.upcoming({}, {}, dt.date.today(), 30), [])
+
+    def test_summary_is_title(self):
+        self.assertEqual(self.m.summary({}), "Test")
+
+    def test_form_html_empty(self):
+        self.assertEqual(self.m.form_html({}, {}, "p_"), "")
+
+    def test_form_parse_returns_none(self):
+        self.assertIsNone(self.m.form_parse({}, {}, {}, "p_"))
+
+    def test_settings_html_empty(self):
+        self.assertEqual(self.m.settings_html({}, {}, "p_"), "")
+
+    def test_settings_parse_appends_nothing(self):
+        errors = []
+        self.m.settings_parse({}, {}, "p_", errors)
+        self.assertEqual(errors, [])
+
+    def test_status_rows_empty(self):
+        self.assertEqual(self.m.status_rows({}, {}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

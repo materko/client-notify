@@ -1,0 +1,63 @@
+{
+  "source_url": "https://example.invalid/kalendar",
+  "types": {
+    "zko": "Zmesovy komunalny odpad",
+    "bio": "BIO",
+    "ku": "KU",
+    "plast": "Plast",
+    "papier": "Papier",
+    "papier_1100l": "Papier 1100 l",
+    "seko": "Zberny dvor",
+    "akcie": "Akcia"
+  },
+  "short_names": {
+    "zko": "ZKO",
+    "bio": "BIO",
+    "ku": "KU",
+    "plast": "Plast",
+    "papier": "Papier",
+    "papier_1100l": "Papier 1100 l",
+    "seko": "Dvor",
+    "akcie": "Akcia"
+  },
+  "zko": {
+    "areas": {
+      "chgrob": {"name": "Chorvatsky Grob", "weekday": 3},
+      "cvoda": {"name": "Cierna Voda", "weekday": 4}
+    },
+    "frequencies": {
+      "F52": "F52 - kazdy tyzden",
+      "F26": "F26 - kazde 2 tyzdne",
+      "F12": "F12 - mesacne",
+      "F6": "F6 - dvojmesacne"
+    }
+  },
+  "years": {
+    "2026": {
+      "zko_biweekly_week_parity": "even",
+      "dates": {
+        "bio": ["2026-12-10"],
+        "ku": ["2026-12-04"],
+        "plast": ["2026-12-11"],
+        "papier": ["2026-12-18"],
+        "papier_1100l": [],
+        "seko": null,
+        "akcie": null
+      },
+      "zko_moves": {"chgrob": {}, "cvoda": {}}
+    },
+    "2027": {
+      "zko_biweekly_week_parity": "odd",
+      "dates": {
+        "bio": [],
+        "ku": [],
+        "plast": [],
+        "papier": [],
+        "papier_1100l": [],
+        "seko": [],
+        "akcie": []
+      },
+      "zko_moves": {"chgrob": {}, "cvoda": {}}
+    }
+  }
+}

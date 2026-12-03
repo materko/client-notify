@@ -1,0 +1,584 @@
+"""Unit tests for notifier/web.py (the web UI, driven directly through the WSGI app() callable).
+
+- notifier/web.py reads its configuration (CONFIG, ADMIN_GROUP, USER_GROUP, ...) from
+  environment variables at import time, so every test sets the env vars first and then
+  reloads the module with importlib.reload().
+- core.Mailer.send is mocked: no real SMTP connection is made.
+- Every config.json lives in a tempfile.TemporaryDirectory.
+"""
+
+import importlib
+import io
+import json
+import os
+import tempfile
+import unittest
+import urllib.parse
+from unittest import mock
+
+from notifier import core
+
+import notifier.web as web
+
+
+def reload_web(**env):
+    """Set environment variables and reload notifier.web so its module-level constants
+    (CONFIG, ADMIN_GROUP, USER_GROUP, TRUSTED_NETS, DATA_DIR, ...) pick them up."""
+    for k in ("NOTIFIER_CONFIG", "NOTIFIER_ADMIN_GROUP", "NOTIFIER_USER_GROUP",
+              "NOTIFIER_LISTEN", "NOTIFIER_TRUSTED_NETS"):
+        os.environ.pop(k, None)
+    os.environ.update(env)
+    importlib.reload(web)
+    return web
+
+
+class WebTestCase(unittest.TestCase):
+    """Base class: a fresh temp config dir and a reloaded web module per test."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config_path = os.path.join(self.tmp.name, "config.json")
+        self.web = reload_web(NOTIFIER_CONFIG=self.config_path, NOTIFIER_ADMIN_GROUP="admins",
+                              NOTIFIER_USER_GROUP="")
+        self.sent = []
+        # core.Mailer.send is replaced by a plain Mock on the class: accessing it through an
+        # instance does not bind self (Mock is not a descriptor), so the side effect takes
+        # only the call's own arguments (to, subject, body), not self.
+        patcher = mock.patch.object(core.Mailer, "send",
+                                    side_effect=lambda to, s, b: self.sent.append((to, s, b)))
+        self.send_mock = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def call(self, method, path, user="eva", groups="", form=None, query="", remote_addr="172.18.0.2"):
+        env = {"REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": query,
+               "HTTP_REMOTE_USER": user, "HTTP_REMOTE_GROUPS": groups,
+               "HTTP_REMOTE_EMAIL": f"{user}@example.com" if user else "",
+               "HTTP_REMOTE_NAME": user.title() if user else "", "REMOTE_ADDR": remote_addr}
+        if method == "POST":
+            form = dict(form) if form is not None else {}
+            form.setdefault("csrf", self.web.csrf_token(user))
+            data = urllib.parse.urlencode(form).encode()
+            env["CONTENT_LENGTH"] = str(len(data))
+            env["wsgi.input"] = io.BytesIO(data)
+        out = {}
+        body = b"".join(self.web.app(env, lambda status, headers: out.update(
+            status=status, headers=dict(headers))))
+        return out["status"], out["headers"].get("Location", ""), body.decode("utf-8")
+
+    def write_raw_config(self, raw):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(raw, f, ensure_ascii=False)
+
+    def read_raw_config(self):
+        with open(self.config_path, encoding="utf-8") as f:
+            return json.load(f)
+
+
+# -------------------------------------------------------------------- config
+
+class ReadWriteConfigTests(WebTestCase):
+    def test_read_raw_without_file_gives_default_config(self):
+        raw = self.web.read_raw()
+        self.assertEqual(raw["recipients"], [])
+        self.assertIn("odpad", raw["modules"])
+
+    def test_read_raw_assigns_ids_and_default_subscriptions(self):
+        self.write_raw_config({"recipients": [{"email": "a@b.cd"}]})
+        raw = self.web.read_raw()
+        self.assertTrue(raw["recipients"][0]["id"])
+        self.assertEqual(raw["recipients"][0]["subscriptions"], {})
+
+    def test_write_raw_round_trips(self):
+        raw = self.web.read_raw()
+        raw["admin_email"] = "admin@example.com"
+        self.web.write_raw(raw)
+        self.assertEqual(self.read_raw_config()["admin_email"], "admin@example.com")
+
+    def test_config_lock_is_usable_as_context_manager(self):
+        with self.web.config_lock():
+            pass  # must not raise (fcntl is None on Windows: see core.Lock)
+
+    def test_resolved_fills_module_settings(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        self.assertTrue(os.path.isabs(cfg["modules"]["odpad"]["calendar_file"]))
+
+    def test_find_by_id_and_username(self):
+        raw = {"recipients": [{"id": "x1", "username": "jan", "email": "jan@example.com"}]}
+        self.assertEqual(self.web.find(raw, rid="x1")["email"], "jan@example.com")
+        self.assertEqual(self.web.find(raw, username="jan")["id"], "x1")
+        self.assertIsNone(self.web.find(raw, rid="nope"))
+
+    def test_web_secret_created_once_and_reused(self):
+        s1 = self.web.web_secret()
+        s2 = self.web.web_secret()
+        self.assertEqual(s1, s2)
+        self.assertEqual(len(s1), 64)  # token_hex(32)
+
+    def test_csrf_token_depends_on_user(self):
+        t1 = self.web.csrf_token("jan")
+        t2 = self.web.csrf_token("eva")
+        t3 = self.web.csrf_token("jan")
+        self.assertEqual(t1, t3)
+        self.assertNotEqual(t1, t2)
+
+    def test_enabled_modules_filters_disabled(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        cfg["modules"]["odpad"]["enabled"] = False
+        self.assertEqual(self.web.enabled_modules(cfg), [])
+
+    def test_prefix(self):
+        self.assertEqual(self.web.prefix("odpad"), "m_odpad_")
+
+
+# ------------------------------------------------------------------ identity
+
+class IdentityTests(WebTestCase):
+    def test_parses_headers(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "jan", "HTTP_REMOTE_EMAIL": "jan@example.com",
+                                   "HTTP_REMOTE_NAME": "Ján", "HTTP_REMOTE_GROUPS": "admins, odpad"})
+        self.assertEqual(ident.user, "jan")
+        self.assertEqual(ident.groups, ["admins", "odpad"])
+        self.assertTrue(ident.admin)
+        self.assertTrue(ident.allowed)
+
+    def test_empty_user_group_allows_everyone(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "x", "HTTP_REMOTE_GROUPS": "nothing"})
+        self.assertTrue(ident.allowed)
+
+    def test_restricted_user_group_denies_outsiders(self):
+        reload_web(NOTIFIER_CONFIG=self.config_path, NOTIFIER_ADMIN_GROUP="admins",
+                   NOTIFIER_USER_GROUP="odpad")
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "x", "HTTP_REMOTE_GROUPS": "other"})
+        self.assertFalse(ident.allowed)
+        ident2 = self.web.Identity({"HTTP_REMOTE_USER": "x", "HTTP_REMOTE_GROUPS": "odpad"})
+        self.assertTrue(ident2.allowed)
+
+
+class TrustedTests(WebTestCase):
+    def test_no_trusted_nets_means_everyone_trusted(self):
+        self.assertTrue(self.web.trusted({"REMOTE_ADDR": "8.8.8.8"}))
+
+    def test_trusted_nets_restrict_access(self):
+        reload_web(NOTIFIER_CONFIG=self.config_path, NOTIFIER_TRUSTED_NETS="172.18.0.0/16")
+        self.assertTrue(self.web.trusted({"REMOTE_ADDR": "172.18.0.5"}))
+        self.assertFalse(self.web.trusted({"REMOTE_ADDR": "8.8.8.8"}))
+
+    def test_invalid_remote_addr_is_not_trusted(self):
+        reload_web(NOTIFIER_CONFIG=self.config_path, NOTIFIER_TRUSTED_NETS="172.18.0.0/16")
+        self.assertFalse(self.web.trusted({"REMOTE_ADDR": "not-an-ip"}))
+
+
+# ----------------------------------------------------------------------- html
+
+class PageAndFormHtmlTests(WebTestCase):
+    def test_page_shows_admin_links_only_for_admin(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
+        html = self.web.page(ident, "Title", "<p>body</p>", msg="hello", errors=["bad"])
+        self.assertIn("Používatelia", html)
+        self.assertIn("hello", html)
+        self.assertIn("bad", html)
+
+    def test_page_hides_admin_links_for_plain_user(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "eva", "HTTP_REMOTE_GROUPS": ""})
+        html = self.web.page(ident, "Title", "<p>body</p>")
+        self.assertNotIn("Používatelia", html)
+
+    def test_recipient_form_admin_view_has_username_field(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
+        raw = self.web.read_raw()
+        html = self.web.recipient_form(ident, raw, {"id": "x", "email": "a@b.cd"}, admin_view=True)
+        self.assertIn('name="username"', html)
+        self.assertIn("Vývoz odpadu", html)  # the odpad module fieldset
+
+    def test_recipient_form_user_view_has_no_username_field(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "eva", "HTTP_REMOTE_GROUPS": ""})
+        raw = self.web.read_raw()
+        html = self.web.recipient_form(ident, raw, {"id": "x", "email": "a@b.cd"}, admin_view=False)
+        self.assertNotIn('name="username"', html)
+
+    def test_upcoming_rows_and_upcoming_empty_without_subscription(self):
+        raw = self.web.read_raw()
+        r = {"email": "a@b.cd", "subscriptions": {}}
+        self.assertEqual(self.web.upcoming_rows(self.web.resolved(raw), r, 30), [])
+        self.assertEqual(self.web.upcoming(raw, r), "")
+
+    def test_upcoming_shows_none_message_when_nothing_scheduled(self):
+        raw = self.web.read_raw()
+        r = {"email": "a@b.cd", "subscriptions": {"odpad": {
+            "types": ["papier_1100l"], "reminders": [{"days_before": 1, "at": "18:00"}]}}}
+        html = self.web.upcoming(raw, r, days=1)
+        self.assertIn("Žiadne termíny", html)
+
+
+# ----------------------------------------------------------------------- forms
+
+class RecipientFromFormTests(WebTestCase):
+    def test_parses_contact_fields_and_subscription(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        form = {"email": "a@b.cd", "name": "Ann", "enabled": "on",
+                "m_odpad_type_bio": "on", "m_odpad_collection_at": "05:00"}
+        r = self.web.recipient_from_form(form, {}, cfg, admin_view=False)
+        self.assertEqual(r["email"], "a@b.cd")
+        self.assertTrue(r["enabled"])
+        self.assertEqual(r["subscriptions"]["odpad"]["types"], ["bio"])
+
+    def test_admin_view_parses_username(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        r = self.web.recipient_from_form({"email": "a@b.cd", "username": "jan"}, {}, cfg, admin_view=True)
+        self.assertEqual(r["username"], "jan")
+
+    def test_non_admin_view_ignores_username_field(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        r = self.web.recipient_from_form({"email": "a@b.cd", "username": "jan"}, {}, cfg, admin_view=False)
+        self.assertNotIn("username", r)
+
+    def test_unchecked_module_removes_subscription(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        old = {"subscriptions": {"odpad": {"types": ["bio"]}}}
+        r = self.web.recipient_from_form({"email": "a@b.cd"}, old, cfg, admin_view=False)
+        self.assertEqual(r["subscriptions"], {})
+
+    def test_write_secret_file_round_trip(self):
+        path = os.path.join(self.tmp.name, "sub", "secret")
+        self.web.write_secret_file(path, "hello")
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "hello")
+
+
+# ---------------------------------------------------------------------- misc
+
+class FmtTsTests(WebTestCase):
+    def test_empty_is_dash(self):
+        self.assertEqual(self.web.fmt_ts(""), "–")
+        self.assertEqual(self.web.fmt_ts(None), "–")
+
+    def test_formats_iso_timestamp(self):
+        self.assertEqual(self.web.fmt_ts("2026-12-10T18:05:00"), "2026-12-10 18:05")
+
+
+class ResponseAndRedirectTests(WebTestCase):
+    def test_redirect_without_msg(self):
+        with self.assertRaises(self.web.Response) as cm:
+            self.web.redirect("/")
+        self.assertEqual(cm.exception.status, "303 See Other")
+        self.assertEqual(dict(cm.exception.headers)["Location"], "/")
+
+    def test_redirect_appends_msg_as_query(self):
+        with self.assertRaises(self.web.Response) as cm:
+            self.web.redirect("/admin/user?id=1", "Uložené")
+        loc = dict(cm.exception.headers)["Location"]
+        self.assertIn("id=1", loc)
+        self.assertIn("msg=", loc)
+
+    def test_require_admin_passes_for_admin(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "m", "HTTP_REMOTE_GROUPS": "admins"})
+        self.web.require_admin(ident)  # no raise
+
+    def test_require_admin_rejects_non_admin(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "e", "HTTP_REMOTE_GROUPS": ""})
+        with self.assertRaises(self.web.Response) as cm:
+            self.web.require_admin(ident)
+        self.assertEqual(cm.exception.status, "403 Forbidden")
+
+
+# ------------------------------------------------------------------- own view
+
+class OwnViewAndSaveTests(WebTestCase):
+    def test_view_own_new_recipient_shows_note(self):
+        status, _, body = self.call("GET", "/", user="eva")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("Zatiaľ nemáte odber", body)
+
+    def test_save_creates_recipient(self):
+        status, loc, body = self.call("POST", "/save", user="eva", form={
+            "email": "eva@example.com", "name": "Eva", "enabled": "on",
+            "m_odpad_type_bio": "on", "m_odpad_collection_at": "05:00",
+            "m_odpad_rem_days_0": "1", "m_odpad_rem_at_0": "18:00"})
+        self.assertEqual(status, "303 See Other", body)
+        raw = self.read_raw_config()
+        self.assertEqual(raw["recipients"][0]["email"], "eva@example.com")
+        self.assertEqual(raw["recipients"][0]["username"], "eva")
+
+    def test_save_validation_error_shown(self):
+        status, _, body = self.call("POST", "/save", user="eva", form={
+            "email": "not-an-email", "enabled": "on"})
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("e-mail", body)
+
+    def test_save_rejects_editing_other_recipient(self):
+        self.write_raw_config({"recipients": [
+            {"id": "other", "username": "morky", "email": "m@example.com", "subscriptions": {}}]})
+        status, _, _ = self.call("POST", "/save", user="eva", form={
+            "id": "other", "email": "eva@example.com", "enabled": "on"})
+        self.assertEqual(status, "403 Forbidden")
+
+    def test_save_admin_view_edits_other_recipient_by_id(self):
+        self.write_raw_config({"recipients": [
+            {"id": "jan1", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
+        status, loc, _ = self.call("POST", "/save", user="morky", groups="admins", form={
+            "id": "jan1", "admin_view": "1", "username": "jan", "email": "jan2@example.com",
+            "enabled": "on"})
+        self.assertEqual(status, "303 See Other")
+        raw = self.read_raw_config()
+        self.assertEqual(raw["recipients"][0]["email"], "jan2@example.com")
+
+    def test_save_admin_view_missing_recipient_404(self):
+        status, _, _ = self.call("POST", "/save", user="morky", groups="admins", form={
+            "id": "nope", "admin_view": "1", "email": "a@b.cd", "enabled": "on"})
+        self.assertEqual(status, "404 Not Found")
+
+    def test_save_duplicate_username_is_rejected(self):
+        self.write_raw_config({"recipients": [
+            {"id": "jan1", "username": "jan", "email": "jan@example.com", "subscriptions": {}},
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "subscriptions": {}}]})
+        status, _, body = self.call("POST", "/save", user="morky", groups="admins", form={
+            "id": "eva1", "admin_view": "1", "username": "jan", "email": "eva@example.com",
+            "enabled": "on"})
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("už má iný príjemca", body)
+
+    def test_test_mail_route_sends_without_saving(self):
+        self.write_raw_config({"admin_email": "admin@example.com",
+                               "smtp": {"host": "smtp.invalid", "from": "n@example.com"},
+                               "recipients": []})
+        status, loc, _ = self.call("POST", "/test-mail", user="eva", form={
+            "email": "eva@example.com", "enabled": "on"})
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][0], "eva@example.com")
+        self.assertEqual(self.read_raw_config()["recipients"], [])  # not saved
+
+    def test_send_test_mail_without_smtp_configured(self):
+        raw = self.web.read_raw()
+        with self.assertRaises(self.web.Response) as cm:
+            self.web.send_test_mail(raw, {"email": "a@b.cd", "subscriptions": {}})
+        self.assertEqual(cm.exception.status, "400 Bad Request")
+
+    def test_send_test_mail_failure_raises_502(self):
+        self.write_raw_config({"admin_email": "admin@example.com",
+                               "smtp": {"host": "smtp.invalid", "from": "n@example.com"},
+                               "recipients": []})
+        self.send_mock.side_effect = OSError("down")
+        raw = self.web.read_raw()
+        with self.assertRaises(self.web.Response) as cm:
+            self.web.send_test_mail(raw, {"email": "a@b.cd", "subscriptions": {}})
+        self.assertEqual(cm.exception.status, "502 Bad Gateway")
+
+
+# ----------------------------------------------------------------- admin users
+
+class AdminUsersTests(WebTestCase):
+    def test_view_users_requires_admin(self):
+        status, _, _ = self.call("GET", "/admin/users", user="eva")
+        self.assertEqual(status, "403 Forbidden")
+
+    def test_view_users_lists_recipients(self):
+        self.write_raw_config({"recipients": [
+            {"id": "j", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
+        status, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("jan@example.com", body)
+
+    def test_add_user_creates_recipient(self):
+        status, loc, _ = self.call("POST", "/admin/users/add", user="morky", groups="admins", form={
+            "username": "jan", "email": "jan@example.com", "name": "Ján"})
+        self.assertEqual(status, "303 See Other")
+        raw = self.read_raw_config()
+        self.assertEqual(raw["recipients"][0]["username"], "jan")
+
+    def test_add_user_duplicate_username_rejected(self):
+        self.write_raw_config({"recipients": [
+            {"id": "j", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
+        status, _, body = self.call("POST", "/admin/users/add", user="morky", groups="admins", form={
+            "username": "jan", "email": "jan2@example.com"})
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("už existuje", body)
+
+    def test_delete_user_removes_recipient(self):
+        self.write_raw_config({"recipients": [
+            {"id": "j", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
+        status, loc, _ = self.call("POST", "/admin/users/delete", user="morky", groups="admins",
+                                   form={"id": "j"})
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(self.read_raw_config()["recipients"], [])
+
+    def test_delete_user_missing_404(self):
+        status, _, _ = self.call("POST", "/admin/users/delete", user="morky", groups="admins",
+                                 form={"id": "nope"})
+        self.assertEqual(status, "404 Not Found")
+
+    def test_view_user_shows_switch_and_form(self):
+        self.write_raw_config({"recipients": [
+            {"id": "j", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
+        status, _, body = self.call("GET", "/admin/user", user="morky", groups="admins", query="id=j")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("Prepnúť na používateľa", body)
+
+    def test_view_user_missing_404(self):
+        status, _, _ = self.call("GET", "/admin/user", user="morky", groups="admins", query="id=nope")
+        self.assertEqual(status, "404 Not Found")
+
+
+# -------------------------------------------------------------- admin settings
+
+class AdminSettingsTests(WebTestCase):
+    def test_view_settings_requires_admin(self):
+        status, _, _ = self.call("GET", "/admin/settings", user="eva")
+        self.assertEqual(status, "403 Forbidden")
+
+    def test_view_settings_shows_status_and_module_fieldset(self):
+        status, _, body = self.call("GET", "/admin/settings", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("Modul: Vývoz odpadu", body)
+        self.assertIn("Posledný beh", body)
+
+    def test_save_settings_success(self):
+        status, loc, _ = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
+            "admin_email": "admin@example.com", "smtp_host": "smtp.example.com", "smtp_port": "587",
+            "smtp_security": "starttls", "smtp_username": "", "smtp_password": "secret",
+            "smtp_from": "U <u@example.com>", "m_odpad_enabled": "on",
+            "m_odpad_pdf_interval_hours": "12", "m_odpad_sheets_enabled": "on",
+            "m_odpad_sheets_interval_days": "5"})
+        self.assertEqual(status, "303 See Other")
+        raw = self.read_raw_config()
+        self.assertEqual(raw["admin_email"], "admin@example.com")
+        self.assertEqual(raw["modules"]["odpad"]["sheets"]["interval_days"], 5)
+        pw_path = os.path.join(self.tmp.name, "smtp_password")
+        self.assertTrue(os.path.exists(pw_path))
+
+    def test_save_settings_validation_errors(self):
+        status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
+            "admin_email": "not-an-email", "smtp_port": "999999", "smtp_security": "none",
+            "m_odpad_pdf_interval_hours": "5", "m_odpad_sheets_interval_days": "5"})
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("E-mail admina", body)
+
+    def test_save_settings_bad_kuma_url_rejected(self):
+        status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
+            "admin_email": "admin@example.com", "smtp_port": "587", "smtp_security": "starttls",
+            "m_odpad_pdf_interval_hours": "5", "m_odpad_sheets_interval_days": "5",
+            "kuma_push_url": "not-a-url"})
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("Push URL", body)
+
+    def test_save_settings_clears_password(self):
+        pw_path = os.path.join(self.tmp.name, "smtp_password")
+        os.makedirs(self.tmp.name, exist_ok=True)
+        with open(pw_path, "w", encoding="utf-8") as f:
+            f.write("old")
+        status, _, _ = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
+            "admin_email": "admin@example.com", "smtp_port": "587", "smtp_security": "starttls",
+            "m_odpad_pdf_interval_hours": "5", "m_odpad_sheets_interval_days": "5",
+            "smtp_password_clear": "on"})
+        self.assertEqual(status, "303 See Other")
+        self.assertFalse(os.path.exists(pw_path))
+
+    def test_save_settings_removes_legacy_late_limit_hours(self):
+        self.write_raw_config({"late_limit_hours": 12, "recipients": []})
+        self.call("POST", "/admin/settings", user="morky", groups="admins", form={
+            "admin_email": "admin@example.com", "smtp_port": "587", "smtp_security": "starttls",
+            "m_odpad_pdf_interval_hours": "5", "m_odpad_sheets_interval_days": "5"})
+        self.assertNotIn("late_limit_hours", self.read_raw_config())
+
+    def test_admin_test_mail_requires_admin_email(self):
+        status, _, body = self.call("POST", "/admin/test-mail", user="morky", groups="admins")
+        self.assertEqual(status, "400 Bad Request")
+
+    def test_admin_test_mail_sends(self):
+        self.write_raw_config({"admin_email": "admin@example.com",
+                               "smtp": {"host": "smtp.invalid", "from": "n@example.com"},
+                               "recipients": []})
+        status, loc, _ = self.call("POST", "/admin/test-mail", user="morky", groups="admins")
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(self.sent[0][0], "admin@example.com")
+
+    def test_admin_test_mail_failure_502(self):
+        self.write_raw_config({"admin_email": "admin@example.com",
+                               "smtp": {"host": "smtp.invalid", "from": "n@example.com"},
+                               "recipients": []})
+        self.send_mock.side_effect = OSError("down")
+        status, _, _ = self.call("POST", "/admin/test-mail", user="morky", groups="admins")
+        self.assertEqual(status, "502 Bad Gateway")
+
+
+# ------------------------------------------------------------------------ app
+
+class AppDispatchTests(WebTestCase):
+    def test_healthz_bypasses_auth(self):
+        status, _, body = self.call("GET", "/healthz", user="")
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(body, "ok")
+
+    def test_untrusted_network_is_forbidden(self):
+        reload_web(NOTIFIER_CONFIG=self.config_path, NOTIFIER_TRUSTED_NETS="10.0.0.0/8")
+        status, _, _ = self.call("GET", "/", user="eva", remote_addr="172.18.0.2")
+        self.assertEqual(status, "403 Forbidden")
+
+    def test_missing_user_is_unauthorized(self):
+        status, _, _ = self.call("GET", "/", user="")
+        self.assertEqual(status, "401 Unauthorized")
+
+    def test_disallowed_group_is_forbidden(self):
+        reload_web(NOTIFIER_CONFIG=self.config_path, NOTIFIER_USER_GROUP="odpad")
+        status, _, _ = self.call("GET", "/", user="eva", groups="other")
+        self.assertEqual(status, "403 Forbidden")
+
+    def test_unknown_route_is_404(self):
+        status, _, _ = self.call("GET", "/nope", user="eva")
+        self.assertEqual(status, "404 Not Found")
+
+    def test_post_too_large_payload_413(self):
+        env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/save", "HTTP_REMOTE_USER": "eva",
+               "HTTP_REMOTE_GROUPS": "", "CONTENT_LENGTH": str(200_000),
+               "wsgi.input": io.BytesIO(b"x" * 200_000), "REMOTE_ADDR": "172.18.0.2"}
+        out = {}
+        body = b"".join(self.web.app(env, lambda s, h: out.update(status=s)))
+        self.assertEqual(out["status"], "413 Payload Too Large")
+
+    def test_post_bad_csrf_is_forbidden(self):
+        env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/save", "HTTP_REMOTE_USER": "eva",
+               "HTTP_REMOTE_GROUPS": "", "REMOTE_ADDR": "172.18.0.2"}
+        data = b"csrf=wrong"
+        env["CONTENT_LENGTH"] = str(len(data))
+        env["wsgi.input"] = io.BytesIO(data)
+        out = {}
+        self.web.app(env, lambda s, h: out.update(status=s))
+        self.assertEqual(out["status"], "403 Forbidden")
+
+    def test_security_headers_present(self):
+        status, _, _ = self.call("GET", "/", user="eva")
+        env = {"REQUEST_METHOD": "GET", "PATH_INFO": "/", "HTTP_REMOTE_USER": "eva",
+               "HTTP_REMOTE_GROUPS": "", "REMOTE_ADDR": "172.18.0.2"}
+        out = {}
+        self.web.app(env, lambda s, h: out.update(headers=dict(h)))
+        self.assertEqual(out["headers"]["X-Frame-Options"], "DENY")
+        self.assertEqual(out["headers"]["X-Content-Type-Options"], "nosniff")
+
+    def test_unhandled_exception_becomes_500(self):
+        with mock.patch.object(self.web, "GET_ROUTES", {"/": mock.Mock(side_effect=RuntimeError("boom"))}):
+            status, _, body = self.call("GET", "/", user="eva")
+        self.assertEqual(status, "500 Internal Server Error")
+        self.assertIn("Chyba servera", body)
+
+
+class QuietHandlerAndMainTests(WebTestCase):
+    def test_quiet_handler_log_message_is_a_noop(self):
+        handler = object.__new__(self.web.QuietHandler)
+        self.assertIsNone(self.web.QuietHandler.log_message(handler, "%s - %s", "GET /", "200"))
+
+    def test_main_starts_server_and_serves_forever(self):
+        reload_web(NOTIFIER_CONFIG=self.config_path, NOTIFIER_LISTEN="127.0.0.1:0")
+        fake_httpd = mock.Mock()
+        fake_httpd.serve_forever.side_effect = RuntimeError("stop the test")
+        with mock.patch.object(self.web, "make_server", return_value=fake_httpd) as make_server:
+            with self.assertRaises(RuntimeError):
+                self.web.main()
+        args, kwargs = make_server.call_args
+        self.assertEqual(args[0], "127.0.0.1")
+        self.assertEqual(args[1], 0)
+        self.assertEqual(kwargs["app"] if "app" in kwargs else args[2], self.web.app)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -158,3 +158,12 @@ access_control:
 
 - `core.due_reminder` vypočíta, ktorá pripomienka je teraz na rade.
 - `ui.reminder_rows` a `ui.parse_reminders` dajú modulu rovnakú tabuľku pripomienok.
+
+## Testy
+
+- Testy sú v priečinku `tests/` a používajú iba `unittest` a `unittest.mock` zo štandardnej knižnice.
+- Beh netreba sieť ani skutočný SMTP: testy nahradia `core.http_get` a `core.Mailer.send`.
+- Spustite celú sadu príkazom `python -X utf8 -m unittest discover -s tests -t .` z koreňa repozitára.
+- Spustite iba jeden súbor príkazom `python -X utf8 -m unittest tests.test_odpad`.
+- Fixtúry (tabuľka Google Sheets, malý `calendar_data.json`) sú v `tests/fixtures/`.
+- Každá nová funkcia alebo metóda v `notifier/` potrebuje aspoň jeden nový test.

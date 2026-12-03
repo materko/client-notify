@@ -1,0 +1,112 @@
+"""Unit tests for notifier/ui.py (HTML helpers for the web UI and module forms)."""
+
+import unittest
+
+from notifier import ui
+
+
+class EscTests(unittest.TestCase):
+    def test_none_becomes_empty_string(self):
+        self.assertEqual(ui.esc(None), "")
+
+    def test_escapes_html_and_quotes(self):
+        self.assertEqual(ui.esc('<a>&"\''), "&lt;a&gt;&amp;&quot;&#x27;")
+
+    def test_non_string_is_stringified(self):
+        self.assertEqual(ui.esc(5), "5")
+
+
+class HiddenTests(unittest.TestCase):
+    def test_renders_hidden_input_with_escaped_value(self):
+        html = ui.hidden("csrf", 'a"b')
+        self.assertEqual(html, '<input type="hidden" name="csrf" value="a&quot;b">')
+
+
+class OptionsTests(unittest.TestCase):
+    def test_marks_selected_option(self):
+        html = ui.options([("a", "Alfa"), ("b", "Beta")], "b")
+        self.assertIn('<option value="a">Alfa</option>', html)
+        self.assertIn('<option value="b" selected>Beta</option>', html)
+
+    def test_no_selection_marks_nothing(self):
+        html = ui.options([("a", "Alfa")], "")
+        self.assertNotIn("selected", html)
+
+
+class CheckboxTests(unittest.TestCase):
+    def test_checked(self):
+        html = ui.checkbox("x", "Label", True)
+        self.assertIn('name="x"', html)
+        self.assertIn("checked", html)
+        self.assertIn("Label", html)
+
+    def test_unchecked(self):
+        html = ui.checkbox("x", "Label", False)
+        self.assertNotIn("checked", html)
+
+
+class ReminderRowsTests(unittest.TestCase):
+    def test_empty_rems_renders_max_rows_with_no_selection(self):
+        html = ui.reminder_rows("p_", None)
+        self.assertEqual(html.count("<tr>"), ui.MAX_REMINDERS + 1)  # + header row
+        self.assertEqual(html.count('value="" selected'), ui.MAX_REMINDERS)
+
+    def test_existing_reminder_is_selected(self):
+        html = ui.reminder_rows("p_", [{"days_before": 2, "at": "18:00"}])
+        self.assertIn('value="2" selected', html)
+        self.assertIn('value="18:00" selected', html)
+
+    def test_non_hourly_time_is_inserted_into_the_hour_list(self):
+        html = ui.reminder_rows("p_", [{"days_before": 1, "at": "18:30"}])
+        self.assertIn('value="18:30" selected', html)
+        # 18:30 is not one of the 24 on-the-hour options, so it must be the custom one inserted
+        self.assertEqual(html.count('value="18:30"'), 1)
+
+
+class ParseRemindersTests(unittest.TestCase):
+    def test_parses_filled_rows_only(self):
+        form = {"p_rem_days_0": "1", "p_rem_at_0": "18:00", "p_rem_days_1": "", "p_rem_at_1": ""}
+        self.assertEqual(ui.parse_reminders(form, "p_"), [{"days_before": 1, "at": "18:00"}])
+
+    def test_row_without_at_is_skipped(self):
+        form = {"p_rem_days_0": "1", "p_rem_at_0": ""}
+        self.assertEqual(ui.parse_reminders(form, "p_"), [])
+
+    def test_multiple_rows(self):
+        form = {"p_rem_days_0": "2", "p_rem_at_0": "08:00", "p_rem_days_1": "0", "p_rem_at_1": "18:00"}
+        self.assertEqual(ui.parse_reminders(form, "p_"),
+                         [{"days_before": 2, "at": "08:00"}, {"days_before": 0, "at": "18:00"}])
+
+    def test_missing_fields_default_to_empty(self):
+        self.assertEqual(ui.parse_reminders({}, "p_"), [])
+
+
+class NumberFieldTests(unittest.TestCase):
+    def test_valid_integer_value(self):
+        errors = []
+        self.assertEqual(ui.number_field({"n": "5"}, "n", 1, 10, "N", errors), 5)
+        self.assertEqual(errors, [])
+
+    def test_valid_float_value_kept_as_float(self):
+        errors = []
+        self.assertEqual(ui.number_field({"n": "2.5"}, "n", 1, 10, "N", errors), 2.5)
+
+    def test_out_of_range_appends_error(self):
+        errors = []
+        self.assertIsNone(ui.number_field({"n": "99"}, "n", 1, 10, "N", errors))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("N", errors[0])
+
+    def test_non_numeric_appends_error(self):
+        errors = []
+        self.assertIsNone(ui.number_field({"n": "abc"}, "n", 1, 10, "N", errors))
+        self.assertEqual(len(errors), 1)
+
+    def test_missing_field_appends_error(self):
+        errors = []
+        self.assertIsNone(ui.number_field({}, "n", 1, 10, "N", errors))
+        self.assertEqual(len(errors), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
