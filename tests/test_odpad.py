@@ -86,6 +86,19 @@ class FakeMailer:
         self.html.append(html)
 
 
+class FakePusher:
+    """A core.Pusher double: records sent push notifications, can be told to fail."""
+
+    def __init__(self):
+        self.sent = []
+        self.fail = False
+
+    def send(self, topic, title, message, click="", tags=()):
+        if self.fail:
+            raise OSError("ntfy 500 Internal Server Error")
+        self.sent.append((topic, title, message, click, tuple(tags)))
+
+
 def make_base_ctx(cfg, state, now, mailer, force=(), dry_run=False):
     return core.RunContext(cfg, "odpad", state, mailer, now, set(force), dry_run)
 
@@ -708,6 +721,36 @@ def html_item(date, wtype="plast", short="Plast", label="PKV – plasty", name="
     return item
 
 
+class PushMessageTests(unittest.TestCase):
+    """push_message() builds the short title/text of the mobile notification."""
+
+    def test_single_date_body_is_just_the_labels(self):
+        items = [html_item(dt.date(2026, 12, 10), wtype="bio", short="BIO", label="BIO")]
+        title, body = odpad.push_message(items, dt.date(2026, 12, 9))
+        self.assertIn("Vývoz odpadu", title)  # same subject as reminder_message()
+        self.assertEqual(body, "BIO\nNádoby vyložte večer pred vývozom.")
+
+    def test_more_dates_each_get_a_when_prefixed_line(self):
+        items = [html_item(dt.date(2026, 12, 10), wtype="bio", short="BIO", label="BIO"),
+                 html_item(dt.date(2026, 12, 13), wtype="plast", short="Plast", label="Plast")]
+        title, body = odpad.push_message(items, dt.date(2026, 12, 9))
+        lines = body.split("\n")
+        self.assertEqual(lines[0], "Zajtra (štvrtok 10.12.2026): BIO")
+        self.assertEqual(lines[1], f"{odpad.when_words(dt.date(2026, 12, 13), dt.date(2026, 12, 9)).capitalize()} "
+                                   f"({odpad.fmt_date(dt.date(2026, 12, 13))}): Plast")
+
+    def test_collection_type_adds_the_night_before_hint(self):
+        items = [html_item(dt.date(2026, 12, 10), wtype="bio", short="BIO", label="BIO")]
+        _, body = odpad.push_message(items, dt.date(2026, 12, 9))
+        self.assertIn("Nádoby vyložte večer pred vývozom.", body)
+
+    def test_non_collection_type_has_no_night_before_hint(self):
+        items = [html_item(dt.date(2026, 12, 10), wtype="akcie", short="Akcia", label="Akcia: textil")]
+        _, body = odpad.push_message(items, dt.date(2026, 12, 9))
+        self.assertNotIn("Nádoby vyložte", body)
+        self.assertEqual(body, "Akcia: textil")
+
+
 class AreaNameTests(unittest.TestCase):
     def setUp(self):
         self.cal = core.load_json(MIN_CAL_FILE)
@@ -861,6 +904,47 @@ class DueRemindersTests(unittest.TestCase):
         ctx = self._ctx(dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), sub)
         sched = odpad.load_schedule(ctx.settings)
         self.assertEqual(odpad.due_reminders(ctx, self.cal, sched), {})
+
+    def _push_ctx(self, now, topic="cn-topic1"):
+        sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["push"]}
+        cfg = make_cfg(self.tmp.name)
+        add_recipient(cfg, "jan@example.com", sub)
+        cfg["recipients"][0]["push_topic"] = topic
+        return make_ctx(cfg, {}, now, FakeMailer())
+
+    def test_push_subscribers_key_ends_with_push_suffix(self):
+        ctx = self._push_ctx(dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ))
+        sched = odpad.load_schedule(ctx.settings)
+        result = odpad.due_reminders(ctx, self.cal, sched, ctx.push_subscribers, "|push", "push_topic")
+        self.assertIn("cn-topic1", result)
+        self.assertTrue(result["cn-topic1"][0]["key"].endswith("|push"))
+
+    def test_push_result_is_grouped_by_push_topic(self):
+        """Two subscribers that share the same secret topic get merged into one group."""
+        sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["push"]}
+        cfg = make_cfg(self.tmp.name)
+        add_recipient(cfg, "jan@example.com", sub, rid="r1")
+        add_recipient(cfg, "eva@example.com", sub, rid="r2")
+        cfg["recipients"][0]["push_topic"] = "cn-shared"
+        cfg["recipients"][1]["push_topic"] = "cn-shared"
+        ctx = make_ctx(cfg, {}, dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), FakeMailer())
+        sched = odpad.load_schedule(ctx.settings)
+        result = odpad.due_reminders(ctx, self.cal, sched, ctx.push_subscribers, "|push", "push_topic")
+        self.assertEqual(len(result), 1)
+        self.assertEqual(len(result["cn-shared"]), 2)
+
+    def test_push_suffix_keeps_email_and_push_sends_independent(self):
+        """The |push suffix means a sent push does not mark the e-mail key (or vice versa) as sent."""
+        ctx = self._push_ctx(dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ))
+        sched = odpad.load_schedule(ctx.settings)
+        push_result = odpad.due_reminders(ctx, self.cal, sched, ctx.push_subscribers, "|push", "push_topic")
+        push_key = push_result["cn-topic1"][0]["key"]
+        ctx.state["sent"][push_key] = ctx.now.isoformat()
+        # the e-mail-style key (same recipient/type/date/idx, no suffix) is unaffected
+        email_key = push_key[:-len("|push")]
+        self.assertNotIn(email_key, ctx.state["sent"])
+        # a second call for push is now skipped (already sent)
+        self.assertEqual(odpad.due_reminders(ctx, self.cal, sched, ctx.push_subscribers, "|push", "push_topic"), {})
 
 
 # --------------------------------------------------------------------- page
@@ -1244,7 +1328,21 @@ class FeatureContextTests(unittest.TestCase):
         ])
         fctx = odpad.FeatureContext(base, "chorvatsky_grob")
         self.assertEqual([r["email"] for r, _ in fctx.subscribers], ["a@b.cd", "b@b.cd", "c@b.cd"])
-        self.assertEqual([r["email"] for r, _ in fctx.email_subscribers], ["a@b.cd", "c@b.cd"])
+
+    def test_push_subscribers_need_the_push_channel_and_a_topic(self):
+        base = self._base([
+            {"id": "a", "email": "a@b.cd", "enabled": True, "push_topic": "cn-a",
+             "subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["push"]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}},
+            {"id": "b", "email": "b@b.cd", "enabled": True,  # push channel but no topic yet
+             "subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["push"]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}},
+            {"id": "c", "email": "c@b.cd", "enabled": True, "push_topic": "cn-c",  # e-mail channel only
+             "subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["email"]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}},
+        ])
+        fctx = odpad.FeatureContext(base, "chorvatsky_grob")
+        self.assertEqual([r["email"] for r, _ in fctx.push_subscribers], ["a@b.cd"])
 
     def test_settings_and_state_are_the_feature_slice(self):
         base = self._base([])
@@ -1431,6 +1529,47 @@ class RunFeatureTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("1 reminder mail(s)", notes)
         self.assertEqual(mailer.sent[0][0], "jan@example.com")
+
+    def _push_ctx(self, topic="cn-topic1", now=None):
+        cfg = make_cfg(self.tmp.name, sheets_enabled=False)
+        add_recipient(cfg, "jan@example.com", {"types": ["bio"],
+                                                "reminders": [{"days_before": 1, "at": "18:00"}],
+                                                "channels": ["push"]})
+        cfg["recipients"][0]["push_topic"] = topic
+        ctx = make_ctx(cfg, {}, now or dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), FakeMailer())
+        ctx.pusher = FakePusher()
+        return ctx
+
+    def test_sends_due_push_and_counts_note(self):
+        ctx = self._push_ctx()
+        ok, notes = odpad.run_feature(ctx)
+        self.assertTrue(ok)
+        self.assertIn("1 push(es)", notes)
+        self.assertEqual(ctx.pusher.sent[0][0], "cn-topic1")
+
+    def test_sent_push_key_is_stored_with_push_suffix(self):
+        ctx = self._push_ctx()
+        odpad.run_feature(ctx)
+        self.assertTrue(any(k.endswith("|push") for k in ctx.state["sent"]))
+
+    def test_push_failure_sets_ok_false_and_logs(self):
+        ctx = self._push_ctx()
+        ctx.pusher.fail = True
+        with self.assertLogs(odpad.log, level="ERROR") as cm:
+            ok, notes = odpad.run_feature(ctx)
+        self.assertFalse(ok)
+        self.assertIn("0 push(es)", notes)
+        self.assertTrue(any("push to" in m for m in cm.output))
+
+    def test_no_push_note_without_push_subscribers(self):
+        """The "N push(es)" note is added only when the municipality has push subscribers."""
+        cfg = make_cfg(self.tmp.name, sheets_enabled=False)
+        add_recipient(cfg, "jan@example.com", {"types": ["bio"],
+                                                "reminders": [{"days_before": 1, "at": "18:00"}]})
+        ctx = make_ctx(cfg, {}, dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), FakeMailer())
+        ctx.pusher = FakePusher()
+        ok, notes = odpad.run_feature(ctx)
+        self.assertFalse(any("push(es)" in n for n in notes))
 
 
 class FeatureUpcomingTests(unittest.TestCase):

@@ -167,6 +167,29 @@ class ConfigTests(unittest.TestCase):
         core.resolve_config(raw, "/base")
         self.assertNotIn("_base_dir", raw)
 
+    def test_resolve_config_ntfy_defaults_without_a_section(self):
+        cfg = core.resolve_config({"recipients": []}, os.path.join(tempfile.gettempdir(), "base"))
+        self.assertEqual(cfg["ntfy"]["server"], "https://ntfy.sh")
+        self.assertEqual(cfg["ntfy"]["server"], core.NTFY_SERVER)
+        self.assertTrue(os.path.isabs(cfg["ntfy"]["token_file"]))
+        self.assertTrue(cfg["ntfy"]["token_file"].endswith("ntfy_token"))
+
+    def test_resolve_config_ntfy_server_trailing_slash_is_stripped(self):
+        raw = {"ntfy": {"server": "https://ntfy.example.com/"}, "recipients": []}
+        cfg = core.resolve_config(raw, tempfile.gettempdir())
+        self.assertEqual(cfg["ntfy"]["server"], "https://ntfy.example.com")
+
+    def test_resolve_config_ntfy_empty_server_falls_back_to_default(self):
+        raw = {"ntfy": {"server": ""}, "recipients": []}
+        cfg = core.resolve_config(raw, tempfile.gettempdir())
+        self.assertEqual(cfg["ntfy"]["server"], core.NTFY_SERVER)
+
+    def test_resolve_config_ntfy_token_file_resolved_to_absolute(self):
+        base = os.path.join(tempfile.gettempdir(), "base")
+        raw = {"ntfy": {"token_file": "custom_token"}, "recipients": []}
+        cfg = core.resolve_config(raw, base)
+        self.assertEqual(cfg["ntfy"]["token_file"], os.path.join(base, "custom_token"))
+
     def test_check_reminders_missing(self):
         errors = []
         core.check_reminders("who", [], errors)
@@ -648,6 +671,106 @@ class MailerTests(unittest.TestCase):
         smtp.send_message.assert_called_once()
 
 
+# --------------------------------------------------------------------- push
+
+class PusherTests(unittest.TestCase):
+    def test_init_stores_ntfy_section_and_dry_run(self):
+        cfg = {"ntfy": {"server": "https://ntfy.invalid", "token_file": ""}}
+        p = core.Pusher(cfg, dry_run=True)
+        self.assertEqual(p.cfg, cfg["ntfy"])
+        self.assertTrue(p.dry_run)
+
+    def test_init_without_ntfy_section_is_safe(self):
+        p = core.Pusher({})
+        self.assertEqual(p.cfg, {})
+        self.assertFalse(p.dry_run)
+
+    def test_server_returns_configured_server_without_trailing_slash(self):
+        p = core.Pusher({"ntfy": {"server": "https://ntfy.invalid/"}})
+        self.assertEqual(p.server(), "https://ntfy.invalid")
+
+    def test_server_falls_back_to_default_without_config(self):
+        p = core.Pusher({})
+        self.assertEqual(p.server(), core.NTFY_SERVER)
+
+    def test_server_falls_back_to_default_on_empty_string(self):
+        p = core.Pusher({"ntfy": {"server": ""}})
+        self.assertEqual(p.server(), core.NTFY_SERVER)
+
+    def test_token_without_token_file_is_empty(self):
+        p = core.Pusher({"ntfy": {"token_file": ""}})
+        self.assertEqual(p._token(), "")
+
+    def test_token_file_missing_on_disk_is_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = core.Pusher({"ntfy": {"token_file": os.path.join(d, "missing")}})
+            self.assertEqual(p._token(), "")
+
+    def test_token_read_and_stripped_from_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ntfy_token")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("sekrettoken\n")
+            p = core.Pusher({"ntfy": {"token_file": path}})
+            self.assertEqual(p._token(), "sekrettoken")
+
+    def test_send_dry_run_prints_and_does_not_call_the_network(self):
+        p = core.Pusher({"ntfy": {"server": "https://ntfy.invalid"}}, dry_run=True)
+        with mock.patch("notifier.core.urllib.request.urlopen") as urlopen, \
+                mock.patch("builtins.print") as prnt:
+            p.send("cn-abcdef1234", "Title", "Message body")
+        urlopen.assert_not_called()
+        out = prnt.call_args[0][0]
+        self.assertIn("Title", out)
+        self.assertIn("Message body", out)
+        self.assertIn("cn-abc***", out)  # only the first 6 characters of the secret topic are shown
+        self.assertNotIn("cn-abcdef1234", out)
+
+    def _fake_response(self):
+        resp = mock.Mock()
+        resp.read.return_value = b""
+        resp.__enter__ = mock.Mock(return_value=resp)
+        resp.__exit__ = mock.Mock(return_value=False)
+        return resp
+
+    def test_send_builds_a_post_json_request_to_the_server_root(self):
+        p = core.Pusher({"ntfy": {"server": "https://ntfy.invalid", "token_file": ""}})
+        with mock.patch("notifier.core.urllib.request.urlopen", return_value=self._fake_response()) as urlopen:
+            p.send("cn-topic1", "Title", "Message", click="https://cn.example.com/", tags=["a", "b"])
+        req = urlopen.call_args[0][0]
+        self.assertEqual(req.full_url, "https://ntfy.invalid")
+        self.assertEqual(req.get_method(), "POST")
+        data = json.loads(req.data)
+        self.assertEqual(data, {"topic": "cn-topic1", "title": "Title", "message": "Message",
+                                "tags": ["a", "b"], "click": "https://cn.example.com/"})
+        self.assertEqual(req.get_header("Content-type"), "application/json")
+        self.assertEqual(req.get_header("User-agent"), core.USER_AGENT)
+        self.assertEqual(urlopen.call_args[1]["timeout"], 30)
+
+    def test_send_without_click_omits_the_click_key(self):
+        p = core.Pusher({"ntfy": {"server": "https://ntfy.invalid", "token_file": ""}})
+        with mock.patch("notifier.core.urllib.request.urlopen", return_value=self._fake_response()) as urlopen:
+            p.send("cn-topic1", "Title", "Message")
+        data = json.loads(urlopen.call_args[0][0].data)
+        self.assertNotIn("click", data)
+
+    def test_send_without_token_has_no_authorization_header(self):
+        p = core.Pusher({"ntfy": {"server": "https://ntfy.invalid", "token_file": ""}})
+        with mock.patch("notifier.core.urllib.request.urlopen", return_value=self._fake_response()) as urlopen:
+            p.send("cn-topic1", "Title", "Message")
+        self.assertIsNone(urlopen.call_args[0][0].get_header("Authorization"))
+
+    def test_send_with_token_adds_bearer_header(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ntfy_token")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("mytoken")
+            p = core.Pusher({"ntfy": {"server": "https://ntfy.invalid", "token_file": path}})
+            with mock.patch("notifier.core.urllib.request.urlopen", return_value=self._fake_response()) as urlopen:
+                p.send("cn-topic1", "Title", "Message")
+            self.assertEqual(urlopen.call_args[0][0].get_header("Authorization"), "Bearer mytoken")
+
+
 # ---------------------------------------------------------------- run/module
 
 class RunContextTests(unittest.TestCase):
@@ -660,6 +783,14 @@ class RunContextTests(unittest.TestCase):
         self.assertEqual(len(ctx.subscribers), 1)
         self.assertEqual(ctx.today, ctx.now.date())
         self.assertEqual(ctx.web_url, "")
+        self.assertIsInstance(ctx.pusher, core.Pusher)
+        self.assertEqual(ctx.pusher.cfg, cfg["ntfy"])
+
+    def test_init_pusher_follows_dry_run(self):
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        ctx = core.RunContext(cfg, "odpad", {}, mailer=mock.Mock(), now=dt.datetime.now(TZ),
+                              force=set(), dry_run=True)
+        self.assertTrue(ctx.pusher.dry_run)
 
     def test_init_reads_web_url(self):
         raw = base_raw_config()

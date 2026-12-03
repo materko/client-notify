@@ -499,6 +499,108 @@ class CalendarHtmlTests(WebTestCase):
         self.assertIn('name="csrf"', html)
 
 
+# ---------------------------------------------------------------------- push
+
+class UsesPushTests(WebTestCase):
+    def test_true_when_a_subscription_has_the_push_channel(self):
+        r = {"subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["push"]}}}}
+        self.assertTrue(self.web.uses_push(r))
+
+    def test_false_with_email_channel_only(self):
+        r = {"subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["email"]}}}}
+        self.assertFalse(self.web.uses_push(r))
+
+    def test_false_without_any_subscription(self):
+        self.assertFalse(self.web.uses_push({}))
+        self.assertFalse(self.web.uses_push(None))
+
+
+class NewPushTopicTests(WebTestCase):
+    def test_returns_a_fresh_random_topic_each_time(self):
+        t1, t2 = self.web.new_push_topic(), self.web.new_push_topic()
+        self.assertNotEqual(t1, t2)
+        self.assertTrue(t1)
+
+    def test_topic_has_the_cn_prefix_and_only_safe_characters(self):
+        topic = self.web.new_push_topic()
+        self.assertTrue(topic.startswith("cn-"))
+        self.assertRegex(topic, r"^[A-Za-z0-9_-]+$")
+
+
+class PushGuideTests(WebTestCase):
+    def _cfg_and_r(self, server=None, name=""):
+        raw = self.web.read_raw()
+        if server:
+            raw["ntfy"] = {"server": server}
+        cfg = self.web.resolved(raw)
+        r = {"id": "x1", "email": "jan@example.com", "name": name, "push_topic": "cn-secret123"}
+        return cfg, r
+
+    def test_contains_topic_server_and_app_links(self):
+        cfg, r = self._cfg_and_r()
+        subject, body = self.web.push_guide(cfg, r)
+        self.assertIn("mobil", subject.lower())
+        self.assertIn("cn-secret123", body)
+        self.assertIn(core.NTFY_SERVER, body)
+        for _, url in self.web.NTFY_APPS:
+            self.assertIn(url, body)
+
+    def test_default_server_note_says_no_change_needed(self):
+        cfg, r = self._cfg_and_r()
+        _, body = self.web.push_guide(cfg, r)
+        self.assertIn("predvolený, netreba meniť", body)
+
+    def test_non_default_server_note_asks_to_change_the_server(self):
+        cfg, r = self._cfg_and_r(server="https://ntfy.example.com")
+        _, body = self.web.push_guide(cfg, r)
+        self.assertNotIn("predvolený, netreba meniť", body)
+        self.assertIn("Use another server", body)
+        self.assertIn("https://ntfy.example.com", body)
+
+    def test_greeting_uses_the_name_when_present(self):
+        cfg, r = self._cfg_and_r(name="Ján")
+        _, body = self.web.push_guide(cfg, r)
+        self.assertIn("Dobrý deň, Ján,", body)
+
+
+class PushHtmlTests(WebTestCase):
+    def test_empty_without_the_push_channel(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "jan"})
+        raw = self.web.read_raw()
+        r = {"id": "x", "subscriptions": {
+            "odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["email"]}}}}
+        self.assertEqual(self.web.push_html(ident, raw, r, False), "")
+
+    def test_empty_without_a_topic_even_with_the_push_channel(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "jan"})
+        raw = self.web.read_raw()
+        r = {"id": "x", "subscriptions": {
+            "odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["push"]}}}}
+        self.assertEqual(self.web.push_html(ident, raw, r, False), "")
+
+    def test_shows_topic_link_and_both_buttons(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "jan"})
+        raw = self.web.read_raw()
+        r = {"id": "x1", "push_topic": "cn-topic1", "subscriptions": {
+            "odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["push"]}}}}
+        html = self.web.push_html(ident, raw, r, False)
+        self.assertIn("cn-topic1", html)
+        self.assertIn(f"{core.NTFY_SERVER}/cn-topic1", html)
+        self.assertIn('<button type="submit" class="secondary" form="pushform">', html)
+        self.assertIn('<button type="submit" class="secondary" form="pushform" formaction="/push/test">', html)
+        self.assertNotIn("<form", html)  # the panel is inside the main form, forms must not nest
+
+
+class PushFormTests(WebTestCase):
+    def test_push_form_is_a_separate_form_with_the_right_fields(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "jan"})
+        html = self.web.push_form(ident, {"id": "x1"}, True)
+        self.assertTrue(html.startswith('<form id="pushform" method="post" action="/push/guide"'))
+        self.assertIn('name="id" value="x1"', html)
+        self.assertIn('name="admin_view" value="1"', html)
+        self.assertIn('name="csrf"', html)
+
+
 class SaveRecipientCalendarTokenTests(WebTestCase):
     def _seed(self):
         """An existing recipient already allowed to use chorvatsky_grob, no subscription yet."""
@@ -544,6 +646,51 @@ class SaveRecipientCalendarTokenTests(WebTestCase):
         self.assertEqual(self.read_raw_config()["recipients"][0]["calendar_token"], "oldtok")
 
 
+class SaveRecipientPushTopicTests(WebTestCase):
+    def _seed(self):
+        """An existing recipient already allowed to use chorvatsky_grob, no subscription yet."""
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "subscriptions": {},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}]})
+
+    def test_creates_a_topic_when_the_push_channel_is_subscribed(self):
+        self._seed()
+        status, _, _ = self.call("POST", "/save", user="eva", form={
+            "id": "eva1", "email": "eva@example.com", "enabled": "on",
+            "m_odpad_chorvatsky_grob_type_bio": "on", "m_odpad_chorvatsky_grob_collection_at": "05:00",
+            "m_odpad_chorvatsky_grob_ch_push": "on",
+            "m_odpad_chorvatsky_grob_rem_days_0": "1", "m_odpad_chorvatsky_grob_rem_at_0": "18:00"})
+        self.assertEqual(status, "303 See Other")
+        raw = self.read_raw_config()
+        self.assertTrue(raw["recipients"][0].get("push_topic"))
+
+    def test_no_topic_with_the_email_channel_only(self):
+        self._seed()
+        status, _, _ = self.call("POST", "/save", user="eva", form={
+            "id": "eva1", "email": "eva@example.com", "enabled": "on",
+            "m_odpad_chorvatsky_grob_type_bio": "on", "m_odpad_chorvatsky_grob_collection_at": "05:00",
+            "m_odpad_chorvatsky_grob_ch_email": "on",
+            "m_odpad_chorvatsky_grob_rem_days_0": "1", "m_odpad_chorvatsky_grob_rem_at_0": "18:00"})
+        self.assertEqual(status, "303 See Other")
+        raw = self.read_raw_config()
+        self.assertNotIn("push_topic", raw["recipients"][0])
+
+    def test_keeps_an_existing_topic_on_resave(self):
+        self.write_raw_config({"recipients": [
+            {"id": "jan1", "username": "eva", "email": "eva@example.com", "push_topic": "cn-oldtopic",
+             "subscriptions": {"odpad": {"chorvatsky_grob": {
+                 "types": ["bio"], "channels": ["push"],
+                 "reminders": [{"days_before": 1, "at": "18:00"}], "collection_at": "05:00"}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}]})
+        status, _, _ = self.call("POST", "/save", user="eva", form={
+            "id": "jan1", "email": "eva@example.com", "enabled": "on",
+            "m_odpad_chorvatsky_grob_type_bio": "on", "m_odpad_chorvatsky_grob_collection_at": "05:00",
+            "m_odpad_chorvatsky_grob_ch_push": "on",
+            "m_odpad_chorvatsky_grob_rem_days_0": "1", "m_odpad_chorvatsky_grob_rem_at_0": "18:00"})
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(self.read_raw_config()["recipients"][0]["push_topic"], "cn-oldtopic")
+
+
 class NewCalendarLinkRouteTests(WebTestCase):
     def test_own_record_gets_a_new_token(self):
         self.write_raw_config({"recipients": [
@@ -567,6 +714,74 @@ class NewCalendarLinkRouteTests(WebTestCase):
         status, _, _ = self.call("POST", "/calendar/new", user="eva", form={"id": "jan1"})
         self.assertEqual(status, "404 Not Found")
         self.assertEqual(self.read_raw_config()["recipients"][0]["calendar_token"], "old")
+
+
+class PushActionRouteTests(WebTestCase):
+    def test_own_record_test_notification_succeeds(self):
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "push_topic": "cn-topic1"}]})
+        with mock.patch.object(core.Pusher, "send") as push_send:
+            status, loc, _ = self.call("POST", "/push/test", user="eva", form={"id": "eva1"})
+        self.assertEqual(status, "303 See Other")
+        push_send.assert_called_once()
+        self.assertEqual(push_send.call_args[0][0], "cn-topic1")
+        self.assertTrue(loc.startswith("/?tab=mobil"), loc)
+
+    def test_own_record_guide_mail_succeeds(self):
+        self.write_raw_config({"smtp": {"host": "smtp.invalid", "from": "n@example.com"}, "recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "push_topic": "cn-topic1"}]})
+        status, loc, _ = self.call("POST", "/push/guide", user="eva", form={"id": "eva1"})
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(self.sent[0][0], "eva@example.com")
+        self.assertTrue(loc.startswith("/?tab=mobil"), loc)
+
+    def test_admin_view_sends_guide_for_another_user(self):
+        self.write_raw_config({"smtp": {"host": "smtp.invalid", "from": "n@example.com"}, "recipients": [
+            {"id": "jan1", "username": "jan", "email": "jan@example.com", "push_topic": "cn-topic1"}]})
+        status, loc, _ = self.call("POST", "/push/guide", user="morky", groups="admins",
+                                   form={"id": "jan1", "admin_view": "1"})
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(self.sent[0][0], "jan@example.com")
+        self.assertTrue(loc.startswith("/admin/user?id=jan1&tab=mobil"), loc)
+
+    def test_404_for_an_unknown_id(self):
+        status, _, _ = self.call("POST", "/push/test", user="eva", form={"id": "nope"})
+        self.assertEqual(status, "404 Not Found")
+
+    def test_404_for_another_users_id_without_admin_view(self):
+        self.write_raw_config({"recipients": [
+            {"id": "jan1", "username": "jan", "email": "jan@example.com", "push_topic": "cn-topic1"},
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "push_topic": "cn-topic2"}]})
+        status, _, _ = self.call("POST", "/push/test", user="eva", form={"id": "jan1"})
+        self.assertEqual(status, "404 Not Found")
+
+    def test_404_without_a_push_topic(self):
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com"}]})
+        status, _, _ = self.call("POST", "/push/test", user="eva", form={"id": "eva1"})
+        self.assertEqual(status, "404 Not Found")
+
+    def test_guide_requires_smtp_to_be_configured(self):
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "push_topic": "cn-topic1"}]})
+        status, _, body = self.call("POST", "/push/guide", user="eva", form={"id": "eva1"})
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("SMTP", body)
+
+    def test_502_when_the_push_send_fails(self):
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "push_topic": "cn-topic1"}]})
+        with mock.patch.object(core.Pusher, "send", side_effect=OSError("ntfy down")):
+            status, _, body = self.call("POST", "/push/test", user="eva", form={"id": "eva1"})
+        self.assertEqual(status, "502 Bad Gateway")
+        self.assertIn("Odoslanie zlyhalo", body)
+
+    def test_502_when_the_guide_mail_fails(self):
+        self.write_raw_config({"smtp": {"host": "smtp.invalid", "from": "n@example.com"}, "recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "push_topic": "cn-topic1"}]})
+        self.send_mock.side_effect = OSError("down")
+        status, _, _ = self.call("POST", "/push/guide", user="eva", form={"id": "eva1"})
+        self.assertEqual(status, "502 Bad Gateway")
 
 
 class CalFeedRouteTests(WebTestCase):
@@ -915,6 +1130,64 @@ class AdminSettingsTests(WebTestCase):
         self.assertEqual(status, "502 Bad Gateway")
 
 
+# --------------------------------------------------------------- mobil (ntfy)
+
+class ViewSettingsMobilTests(WebTestCase):
+    def test_mobil_tab_has_the_ntfy_server_input(self):
+        status, _, body = self.call("GET", "/admin/settings", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertIn('id="tab_settings_mobil"', body)
+        self.assertIn('name="ntfy_server"', body)
+        self.assertIn(core.NTFY_SERVER, body)
+
+
+class SaveSettingsNtfyTests(WebTestCase):
+    def _base_form(self, **extra):
+        form = {"admin_email": "admin@example.com", "smtp_port": "587", "smtp_security": "starttls",
+                "m_odpad_chorvatsky_grob_pdf_interval_hours": "5",
+                "m_odpad_chorvatsky_grob_sheets_interval_days": "5",
+                "m_odpad_zohor_pdf_interval_hours": "5", "m_odpad_zohor_sheets_interval_days": "5"}
+        form.update(extra)
+        return form
+
+    def test_stores_the_ntfy_server(self):
+        status, _, _ = self.call("POST", "/admin/settings", user="morky", groups="admins",
+                                 form=self._base_form(ntfy_server="https://ntfy.example.com/"))
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(self.read_raw_config()["ntfy"]["server"], "https://ntfy.example.com")
+
+    def test_rejects_a_server_without_http_prefix(self):
+        status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins",
+                                    form=self._base_form(ntfy_server="ntfy.example.com"))
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("Server ntfy", body)
+
+    def test_writes_the_token_file(self):
+        status, _, _ = self.call("POST", "/admin/settings", user="morky", groups="admins",
+                                 form=self._base_form(ntfy_token="sekret"))
+        self.assertEqual(status, "303 See Other")
+        token_path = os.path.join(self.tmp.name, "ntfy_token")
+        self.assertTrue(os.path.exists(token_path))
+        with open(token_path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "sekret")
+
+    def test_clears_the_token_file(self):
+        token_path = os.path.join(self.tmp.name, "ntfy_token")
+        os.makedirs(self.tmp.name, exist_ok=True)
+        with open(token_path, "w", encoding="utf-8") as f:
+            f.write("old")
+        status, _, _ = self.call("POST", "/admin/settings", user="morky", groups="admins",
+                                 form=self._base_form(ntfy_token_clear="on"))
+        self.assertEqual(status, "303 See Other")
+        self.assertFalse(os.path.exists(token_path))
+
+    def test_empty_server_falls_back_to_the_default(self):
+        status, _, _ = self.call("POST", "/admin/settings", user="morky", groups="admins",
+                                 form=self._base_form())
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(self.read_raw_config()["ntfy"]["server"], core.NTFY_SERVER)
+
+
 # --------------------------------------------------------- odpad permissions
 
 class AdminPermissionsTests(WebTestCase):
@@ -1209,6 +1482,35 @@ class RecipientFormTabsTests(WebTestCase):
         self.assertIn('.dirty .actions::before{content:"Máte neuložené zmeny"', self.web.CSS)
 
 
+class RecipientFormMobilTabTests(WebTestCase):
+    def test_mobil_tab_and_pushform_appear_with_a_push_subscription_and_topic(self):
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "push_topic": "cn-topic1",
+             "subscriptions": {"odpad": {"chorvatsky_grob": {
+                 "types": ["bio"], "channels": ["push"],
+                 "reminders": [{"days_before": 1, "at": "18:00"}], "collection_at": "05:00"}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}]})
+        status, _, body = self.call("GET", "/", user="eva")
+        self.assertEqual(status, "200 OK")
+        self.assertIn('id="tab_page_mobil"', body)
+        self.assertIn("cn-topic1", body)
+        self.assertIn('<form id="pushform" method="post" action="/push/guide"', body)
+        # the pushform stays outside the main /save form (forms must not nest)
+        self.assertLess(body.index("</form>"), body.index('<form id="pushform"'))
+
+    def test_no_mobil_tab_without_the_push_channel(self):
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com",
+             "subscriptions": {"odpad": {"chorvatsky_grob": {
+                 "types": ["bio"], "channels": ["email"],
+                 "reminders": [{"days_before": 1, "at": "18:00"}], "collection_at": "05:00"}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}]})
+        status, _, body = self.call("GET", "/", user="eva")
+        self.assertEqual(status, "200 OK")
+        self.assertNotIn('id="tab_page_mobil"', body)
+        self.assertNotIn('<form id="pushform"', body)
+
+
 class SettingsTabsTests(WebTestCase):
     def test_settings_page_has_tabs_and_opens_the_tab_from_the_query(self):
         status, _, body = self.call("GET", "/admin/settings", user="morky", groups="admins", query="tab=smtp")
@@ -1446,3 +1748,37 @@ class InviteSyncLaterTests(WebTestCase):
             status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins", form=form)
         self.assertEqual(status, "303 See Other", body)
         self.assertEqual(later.call_args.args[2], {"u1"})
+
+
+
+class TestMailButtonTests(WebTestCase):
+    """The test e-mail button sits in the Kontakt tab, the action bar has only Uložiť."""
+
+    def test_channel_codes_takes_subscriptions_with_types(self):
+        r = {"subscriptions": {"odpad": {"zohor": {"types": ["plast"], "channels": ["push"]},
+                                         "chorvatsky_grob": {"types": [], "channels": ["invite"]}}}}
+        self.assertEqual(self.web.channel_codes(r), {"push"})
+        self.assertEqual(self.web.channel_codes(None), set())
+
+    def test_button_is_in_the_contact_tab_and_the_bar_has_only_save(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "eva"})
+        html = self.web.recipient_form(ident, self.web.read_raw(), {"email": "a@b.cd"}, admin_view=False)
+        contact = html[html.index('<section class="tab-p" data-tab="kontakt"'):]
+        contact = contact[:contact.index("</section>")]
+        self.assertIn('formaction="/test-mail">Poslať testovací e-mail</button>', contact)
+        self.assertIn('<div class="actions"><button type="submit">Uložiť</button></div>', html)
+        self.assertIn(".field-act{", self.web.CSS)
+
+    def test_route_sends_only_the_e_mail_and_returns_to_the_contact_tab(self):
+        self.write_raw_config({"smtp": {"host": "smtp.invalid", "from": "n@example.com"}, "recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "push_topic": "cn-abc",
+             "subscriptions": {}, "allowed": {"odpad": ["zohor"]}}]})
+        form = {"id": "eva1", "email": "eva@example.com", "enabled": "on", "tab_page": "kontakt",
+                "m_odpad_zohor_type_plast": "on", "m_odpad_zohor_collection_at": "05:00",
+                "m_odpad_zohor_ch_push": "on", "m_odpad_zohor_rem_days_0": "1", "m_odpad_zohor_rem_at_0": "18:00"}
+        with mock.patch.object(core.Pusher, "send") as push:
+            status, loc, body = self.call("POST", "/test-mail", user="eva", form=form)
+        self.assertEqual(status, "303 See Other", body)
+        push.assert_not_called()
+        self.assertEqual(self.sent[0][0], "eva@example.com")
+        self.assertTrue(loc.startswith("/?tab=kontakt&msg="), loc)
