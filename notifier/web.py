@@ -383,11 +383,12 @@ a{color:var(--brand)}
 .top-in{max-width:1040px;margin:0 auto;padding:.6rem clamp(.8rem,3vw,1.5rem);display:flex;align-items:center;gap:.4rem 1rem;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:.5rem;font-weight:700;font-size:1.05rem;color:var(--text);text-decoration:none}
 .brand i{display:grid;place-items:center;width:2rem;height:2rem;border-radius:9px;background:var(--brand);color:var(--card);font-style:normal}
-.nav{display:flex;gap:.3rem;overflow-x:auto;scrollbar-width:none}
+.nav{order:1;display:flex;gap:.3rem;overflow-x:auto;scrollbar-width:none}
 .nav a{padding:.45rem .8rem;border-radius:999px;color:var(--muted);text-decoration:none;white-space:nowrap;font-weight:500}
 .nav a:hover{background:var(--bg);color:var(--text)}
 .nav a.on{background:var(--brand-soft);color:var(--brand)}
-.who{margin-left:auto;color:var(--muted);font-size:.88rem;white-space:nowrap}
+.who{order:2;margin-left:auto;color:var(--muted);font-size:.88rem;white-space:nowrap}
+.navbtn{display:none}
 .who b{display:inline-block;padding:.15rem .5rem;margin-left:.3rem;border-radius:999px;background:var(--brand-soft);color:var(--brand);font-size:.75rem}
 main{max-width:1040px;margin:0 auto;padding:clamp(1rem,3vw,2rem) clamp(.8rem,3vw,1.5rem) 5rem}
 h1{font-size:clamp(1.4rem,3.5vw,1.9rem);line-height:1.2;margin:.2rem 0 1.2rem}
@@ -462,10 +463,15 @@ label.tab-l:hover{color:var(--text)}
 @media (min-width:641px){td.nw{white-space:nowrap}}
 @media (min-width:641px){table.list td,table.list th{padding:.45rem .8rem;vertical-align:middle}td.act{width:1%;white-space:nowrap}td.act .row-actions{flex-wrap:nowrap;justify-content:flex-end}td.act .row-actions .btn,td.act .row-actions button{min-height:32px;padding:.2rem .7rem}}
 @media (max-width:640px){
-.tab-bar,.nav{-webkit-mask-image:linear-gradient(90deg,#000 80%,transparent);mask-image:linear-gradient(90deg,#000 80%,transparent)}
+.tab-bar{-webkit-mask-image:linear-gradient(90deg,#000 80%,transparent);mask-image:linear-gradient(90deg,#000 80%,transparent)}
 .cards{grid-template-columns:1fr 1fr;gap:.6rem}.card{padding:.7rem .8rem}.card:first-child{grid-column:1/-1}
 .card p{font-size:.92rem}.card .pill{white-space:normal}
-.who{order:2;margin-left:auto}.nav{order:3;width:100%}
+.who{order:2;margin-left:auto}.nav{order:4;width:100%;flex-direction:column;overflow:visible}
+.navbtn{order:3;display:grid;place-items:center;width:44px;height:44px;border:1px solid var(--line);border-radius:10px;
+cursor:pointer;font-size:1.3rem;color:var(--text);user-select:none}
+.navt:checked+.navbtn{background:var(--brand-soft);color:var(--brand)}
+.navt~.nav{display:none}.navt:checked~.nav{display:flex;padding:.3rem 0 .2rem;border-top:1px solid var(--line)}
+.navt~.nav a{padding:.75rem .8rem;border-radius:10px}
 .actions{position:sticky;bottom:0;margin:1rem -.8rem 0;padding:.7rem .8rem calc(.7rem + env(safe-area-inset-bottom));
 background:var(--card);border-top:1px solid var(--line);box-shadow:0 -4px 16px rgba(0,0,0,.08)}
 .actions button,.actions .btn{flex:1 1 9rem;padding:.5rem .7rem}
@@ -475,6 +481,19 @@ table.list tr:last-child{border-bottom:0}
 table.list td{display:flex;gap:1rem;justify-content:space-between;padding:.25rem 0;border:0;text-align:right}
 table.list td::before{content:attr(data-label);color:var(--muted);text-align:left;font-size:.85rem}
 table.list td[data-label=""]::before{content:none}
+table.list.users tr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.1rem .8rem;padding:.6rem .9rem;align-items:center}
+table.list.users tr.head{display:none}
+table.list.users td{display:block;grid-column:1;padding:0;text-align:left;overflow-wrap:anywhere}
+table.list.users td::before{content:none}
+table.list.users td:empty,table.list.users td.u-login,table.list.users td.u-on{display:none}
+table.list.users td.u-name{order:1;font-weight:600}
+table.list.users td.u-mail{order:2;color:var(--muted);font-size:.88rem}
+table.list.users td.u-subs{order:3;font-size:.85rem;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+table.list.users td.u-off{order:4;color:var(--danger);font-size:.85rem;font-weight:600}
+table.list.users td.u-off::before{content:"Aktívny: "}
+table.list.users td.act{grid-column:2;grid-row:1/span 4}
+table.list.users .row-actions{flex-direction:column;gap:.3rem}
+table.list.users .row-actions .btn,table.list.users .row-actions button{min-height:34px;padding:.2rem .7rem;font-size:.85rem;width:100%}
 .kv td:first-child{width:auto}
 }
 """
@@ -512,14 +531,17 @@ def page(ident, title, body, msg="", errors=()):
         notes += '<div class="err" role="alert"><b>Chyby:</b><ul>' + "".join(
             f"<li>{esc(e)}</li>" for e in errors) + "</ul></div>"
     admin = " <b>admin</b>" if ident.admin else ""
+    # On a narrow screen the admin links fold into a menu: the button toggles a hidden checkbox (no JS).
+    menu_button = ('<input type="checkbox" id="navt" class="navt" hidden>'
+                   '<label for="navt" class="navbtn" aria-label="Menu" title="Menu">☰</label>' if ident.admin else "")
     script = f"<script>{GUARD_JS}</script>" if "data-guard" in body else ""
     return f"""<!doctype html><html lang="sk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#166534">
 <title>{esc(title)} – {APP_TITLE}</title><style>{CSS}</style></head><body>
 <header class="top"><div class="top-in"><a class="brand" href="/"><i aria-hidden="true">✓</i>{APP_TITLE}</a>
-<nav class="nav" aria-label="Hlavná navigácia">{nav_links(ident, title)}</nav>
-<span class="who">{esc(ident.user)}{admin}</span></div></header>
+<span class="who">{esc(ident.user)}{admin}</span>{menu_button}
+<nav class="nav" aria-label="Hlavná navigácia">{nav_links(ident, title)}</nav></div></header>
 <main><h1>{esc(title)}</h1>{notes}{body}</main>{script}</body></html>"""
 
 
@@ -857,8 +879,9 @@ def view_users(ident, raw, query):
         subs = "; ".join(MODULES[k].summary(s) for k, s in r.get("subscriptions", {}).items() if k in MODULES)
         if not has_permissions(r, cfg):
             subs = (subs + " " if subs else "") + "(bez povolení)"
-        rows += f"""<tr><td data-label="Login">{esc(r.get("username", "–"))}</td><td data-label="E-mail">{esc(r.get("email"))}</td>
-<td data-label="Meno">{esc(r.get("name", ""))}</td><td data-label="Odber">{esc(subs)}</td><td data-label="Aktívny">{"áno" if r.get("enabled", True) else "nie"}</td>
+        on = r.get("enabled", True)
+        rows += f"""<tr><td data-label="Login" class="u-login">{esc(r.get("username", "–"))}</td><td data-label="E-mail" class="u-mail">{esc(r.get("email"))}</td>
+<td data-label="Meno" class="u-name">{esc(r.get("name", ""))}</td><td data-label="Odber" class="u-subs">{esc(subs)}</td><td data-label="Aktívny" class="{"u-on" if on else "u-off"}">{"áno" if on else "nie"}</td>
 <td data-label="" class="act"><div class="row-actions"><a class="btn secondary" href="/admin/user?id={esc(r["id"])}">Upraviť</a>
 <form class="inline" method="post" action="/admin/users/delete" onsubmit="return confirm('Zmazať {esc(r.get("email"))}?')">
 {hidden("csrf", csrf_token(ident.user))}{hidden("id", r["id"])}<button type="submit" class="danger">Zmazať</button></form></div></td></tr>"""
@@ -870,7 +893,7 @@ def view_users(ident, raw, query):
 <label>Meno<br><input type="text" name="name"></label>
 </fieldset>{allowed_html(cfg, {}, "Moduly a funkcionality")}<div class="add-act"><button type="submit">Pridať</button></div></form>
 </details>
-<div class="table-wrap"><table class="list"><tr class="head"><th>Login</th><th>E-mail</th><th>Meno</th><th>Odber</th><th>Aktívny</th><th></th></tr>
+<div class="table-wrap"><table class="list users"><tr class="head"><th>Login</th><th>E-mail</th><th>Meno</th><th>Odber</th><th>Aktívny</th><th></th></tr>
 {rows or '<tr><td colspan="6" class="muted">Žiadni používatelia.</td></tr>'}</table></div>"""
     return page(ident, "Používatelia", body, query.get("msg", ""))
 

@@ -217,7 +217,7 @@ class PageAndFormHtmlTests(WebTestCase):
         self.write_raw_config({"recipients": [{"id": "u1", "email": "a@b.cd", "subscriptions": {}}]})
         status, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
         self.assertEqual(status, "200 OK")
-        self.assertIn('<table class="list">', body)
+        self.assertIn('<table class="list users">', body)
         self.assertIn('data-label="E-mail"', body)
         self.assertIn('class="danger"', body)
 
@@ -1037,7 +1037,7 @@ class AdminUsersTests(WebTestCase):
         self.write_raw_config({"recipients": [
             {"id": "j", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
         _, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
-        row_start = body.index('<td data-label="Login">jan</td>')
+        row_start = body.index('<td data-label="Login" class="u-login">jan</td>')
         row_html = body[row_start:body.index("</tr>", row_start)]
         self.assertIn('<td data-label="" class="act">', row_html)
         actions_start = row_html.index('<div class="row-actions">')
