@@ -19,7 +19,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 from email.message import EmailMessage
-from email.utils import make_msgid
+from email.utils import formatdate, make_msgid
 
 try:
     import fcntl
@@ -367,6 +367,7 @@ class Mailer:
         msg["From"] = self.cfg["from"]
         msg["To"] = to
         msg["Subject"] = subject
+        msg["Date"] = formatdate(localtime=True)  # RFC 5322 needs Date; without it Gmail rates the mail as spam
         msg["Message-ID"] = make_msgid(domain=self.cfg["from"].split("@")[-1].strip(">"))
         msg.set_content(body)
         if html:

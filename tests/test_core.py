@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import tempfile
+import email.utils
 import unittest
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -583,6 +584,16 @@ class MailerTests(unittest.TestCase):
         self.assertEqual([p.get_content_type() for p in parts], ["text/plain", "text/html"])
         self.assertIn("plain body", parts[0].get_content())
         self.assertIn("<p>html body</p>", parts[1].get_content())
+
+    def test_send_sets_date_and_message_id_headers(self):
+        cfg = {"smtp": {"from": "Upozornenia <a@b.cd>", "host": "smtp.invalid", "port": 25, "security": "none"}}
+        smtp = mock.MagicMock()
+        smtp.__enter__.return_value = smtp
+        with mock.patch("notifier.core.smtplib.SMTP", return_value=smtp):
+            core.Mailer(cfg).send("to@b.cd", "subj", "plain body")
+        msg = smtp.send_message.call_args[0][0]
+        self.assertIsNotNone(email.utils.parsedate_to_datetime(msg["Date"]))
+        self.assertTrue(msg["Message-ID"].endswith("@b.cd>"), msg["Message-ID"])
 
     def test_send_without_html_is_text_only(self):
         cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid", "port": 25, "security": "none"}}
