@@ -808,6 +808,90 @@ class RunContextTests(unittest.TestCase):
         ctx.admin_mail("Subject", "Body")
         mailer.send.assert_called_once_with("admin@example.com", f"[{core.APP_NAME}] Subject", "Body")
 
+    def test_history_defaults_to_an_empty_list(self):
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        ctx = core.RunContext(cfg, "odpad", {}, mailer=mock.Mock(), now=dt.datetime.now(TZ),
+                              force=set(), dry_run=False)
+        self.assertEqual(ctx.history, [])
+
+    def test_history_uses_the_list_given_to_the_constructor(self):
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        given = []
+        ctx = core.RunContext(cfg, "odpad", {}, mailer=mock.Mock(), now=dt.datetime.now(TZ),
+                              force=set(), dry_run=False, history=given)
+        self.assertIs(ctx.history, given)
+
+    def test_admin_mail_records_a_sent_mail_in_the_history(self):
+        mailer = mock.Mock()
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        now = dt.datetime(2026, 12, 3, 20, 5, tzinfo=TZ)
+        ctx = core.RunContext(cfg, "odpad", {}, mailer=mailer, now=now, force=set(), dry_run=False)
+        ctx.admin_mail("Subject", "Body")
+        self.assertEqual(ctx.history, [{"at": now.isoformat(timespec="seconds"), "channel": "admin",
+                                        "to": "admin@example.com", "what": "Subject", "ok": True}])
+
+    def test_admin_mail_records_and_reraises_a_failure(self):
+        mailer = mock.Mock(send=mock.Mock(side_effect=OSError("boom")))
+        cfg = core.resolve_config(base_raw_config(), tempfile.gettempdir())
+        now = dt.datetime(2026, 12, 3, 20, 5, tzinfo=TZ)
+        ctx = core.RunContext(cfg, "odpad", {}, mailer=mailer, now=now, force=set(), dry_run=False)
+        with self.assertRaises(OSError):
+            ctx.admin_mail("Subject", "Body")
+        self.assertEqual(len(ctx.history), 1)
+        entry = ctx.history[0]
+        self.assertFalse(entry["ok"])
+        self.assertEqual(entry["error"], "OSError: boom")
+
+
+class RecordAndTrimHistoryTests(unittest.TestCase):
+    def test_record_appends_an_entry_with_every_field(self):
+        history = []
+        now = dt.datetime(2026, 12, 3, 20, 5, tzinfo=TZ)
+        core.record(history, now, "email", "a@b.cd", "Subject")
+        self.assertEqual(history, [{"at": now.isoformat(timespec="seconds"), "channel": "email",
+                                    "to": "a@b.cd", "what": "Subject", "ok": True}])
+
+    def test_record_with_none_history_is_a_no_op(self):
+        core.record(None, dt.datetime.now(TZ), "email", "a@b.cd", "Subject")  # must not raise
+
+    def test_record_an_exception_error_as_type_colon_message(self):
+        history = []
+        core.record(history, dt.datetime.now(TZ), "email", "a@b.cd", "Subject", False, OSError("boom"))
+        self.assertEqual(history[0]["ok"], False)
+        self.assertEqual(history[0]["error"], "OSError: boom")
+
+    def test_record_a_string_error_kept_as_is(self):
+        history = []
+        core.record(history, dt.datetime.now(TZ), "email", "a@b.cd", "Subject", False, "plain text")
+        self.assertEqual(history[0]["error"], "plain text")
+
+    def test_record_cuts_the_error_to_300_characters(self):
+        history = []
+        core.record(history, dt.datetime.now(TZ), "email", "a@b.cd", "Subject", False, OSError("x" * 400))
+        self.assertEqual(len(history[0]["error"]), 300)
+
+    def test_record_without_an_error_has_no_error_key(self):
+        history = []
+        core.record(history, dt.datetime.now(TZ), "email", "a@b.cd", "Subject")
+        self.assertNotIn("error", history[0])
+
+    def test_trim_history_keeps_only_the_last_history_max_records(self):
+        state = {"history": [{"i": i} for i in range(core.HISTORY_MAX + 5)]}
+        core.trim_history(state)
+        self.assertEqual(len(state["history"]), core.HISTORY_MAX)
+        self.assertEqual(state["history"][0], {"i": 5})
+        self.assertEqual(state["history"][-1], {"i": core.HISTORY_MAX + 4})
+
+    def test_trim_history_leaves_a_short_history_unchanged(self):
+        state = {"history": [{"i": 1}]}
+        core.trim_history(state)
+        self.assertEqual(state["history"], [{"i": 1}])
+
+    def test_trim_history_without_a_history_key_does_nothing(self):
+        state = {}
+        core.trim_history(state)
+        self.assertEqual(state, {})
+
 
 class ModuleBaseTests(unittest.TestCase):
     """The base Module class gives every module a safe no-op default."""

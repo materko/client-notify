@@ -148,6 +148,32 @@ class SendTests(unittest.TestCase):
         with self.assertRaises(OSError):
             invites.send(mailer, "REQUEST", ev, "a@b.cd", 0, "org@b.cd", False, NOW)
 
+    def test_a_sent_invite_is_recorded_in_the_history(self):
+        mailer = FakeMailer()
+        ev = {"uid": "u1@x", "start": dt.datetime(2026, 12, 10, 18, 0, tzinfo=TZ), "summary": "S"}
+        history = []
+        invites.send(mailer, "REQUEST", ev, "a@b.cd", 0, "org@b.cd", False, NOW, history)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["channel"], "invite")
+        self.assertEqual(history[0]["to"], "a@b.cd")
+        self.assertTrue(history[0]["ok"])
+
+    def test_a_failing_invite_is_recorded_in_the_history_and_still_raises(self):
+        mailer = FakeMailer()
+        mailer.fail_to.add("a@b.cd")
+        ev = {"uid": "u1@x", "start": dt.datetime(2026, 12, 10, 18, 0, tzinfo=TZ), "summary": "S"}
+        history = []
+        with self.assertRaises(OSError):
+            invites.send(mailer, "REQUEST", ev, "a@b.cd", 0, "org@b.cd", False, NOW, history)
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]["ok"])
+        self.assertIn("SMTP 421 service not available", history[0]["error"])
+
+    def test_without_a_history_nothing_is_recorded(self):
+        mailer = FakeMailer()
+        ev = {"uid": "u1@x", "start": dt.datetime(2026, 12, 10, 18, 0, tzinfo=TZ), "summary": "S"}
+        invites.send(mailer, "REQUEST", ev, "a@b.cd", 0, "org@b.cd", False, NOW)  # history=None, must not raise
+
 
 # ------------------------------------------------------------------ cancel_future
 
@@ -171,6 +197,18 @@ class CancelFutureTests(unittest.TestCase):
         self.assertEqual(len(mailer.calls), 1)
         self.assertEqual(mailer.calls[0][0], "a@b.cd")
         self.assertEqual(mailer.calls[0][4][0], "CANCEL")
+
+    def test_cancelled_events_are_recorded_as_invite_entries_in_the_history(self):
+        mailer = FakeMailer()
+        rec = {"email": "a@b.cd", "events": {
+            "future": {"seq": 0, "hash": "h", "status": "sent",
+                       "start": (NOW + dt.timedelta(days=1)).isoformat(), "minutes": 1, "summary": "F"}}}
+        history = []
+        invites.cancel_future(mailer, rec, "org@b.cd", NOW, history=history)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["channel"], "invite")
+        self.assertEqual(history[0]["to"], "a@b.cd")
+        self.assertTrue(history[0]["ok"])
 
     def test_the_only_filter_restricts_which_uids_are_cancelled(self):
         mailer = FakeMailer()
@@ -196,6 +234,18 @@ class CancelFutureTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(rec["events"]["x"]["status"], "sent")  # unchanged, retried next run
 
+    def test_a_failed_cancel_is_recorded_as_a_failed_invite_entry(self):
+        mailer = FakeMailer()
+        mailer.fail_to.add("a@b.cd")
+        rec = {"email": "a@b.cd", "events": {
+            "x": {"seq": 0, "hash": "h", "status": "sent",
+                  "start": (NOW + dt.timedelta(days=1)).isoformat(), "minutes": 1, "summary": "X"}}}
+        history = []
+        invites.cancel_future(mailer, rec, "org@b.cd", NOW, history=history)
+        self.assertEqual(len(history), 1)
+        self.assertFalse(history[0]["ok"])
+        self.assertIn("SMTP 421 service not available", history[0]["error"])
+
 
 # ------------------------------------------------------------------------ sync
 
@@ -218,6 +268,27 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(next(iter(events.values()))["seq"], 0)
         self.assertEqual(next(iter(events.values()))["status"], "sent")
+
+    def test_sync_records_the_sent_invite_in_the_state_history(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_invite_cfg(d)
+            state = {}
+            mailer = FakeMailer()
+            invites.sync(cfg, state, mailer, NOW)
+        self.assertEqual(len(state["history"]), 1)
+        self.assertEqual(state["history"][0]["channel"], "invite")
+        self.assertEqual(state["history"][0]["to"], "jan@example.com")
+        self.assertTrue(state["history"][0]["ok"])
+
+    def test_sync_records_a_failed_invite_in_the_state_history(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_invite_cfg(d)
+            state = {}
+            mailer = FakeMailer()
+            mailer.fail_to.add("jan@example.com")
+            invites.sync(cfg, state, mailer, NOW)
+        self.assertEqual(len(state["history"]), 1)
+        self.assertFalse(state["history"][0]["ok"])
 
     def test_second_run_with_no_change_sends_nothing(self):
         with tempfile.TemporaryDirectory() as d:
@@ -498,10 +569,20 @@ class SyncOnlyAndNowTests(unittest.TestCase):
         self.assertIn("jan", state["invites"])
         self.assertTrue(notes[0].endswith("0 cancelled"))
 
+    def test_sync_now_trims_the_history_to_history_max(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_invite_cfg(d)
+            core.save_json(cfg["state_file"], {"history": [{"i": i} for i in range(core.HISTORY_MAX + 3)]})
+            with mock.patch.object(invites.core, "Mailer", return_value=FakeMailer()):
+                invites.sync_now(cfg, ["jan"], NOW)  # also appends one "invite" history entry
+            state = core.load_json(cfg["state_file"])
+        self.assertEqual(len(state["history"]), core.HISTORY_MAX)
+        self.assertEqual(state["history"][-1]["channel"], "invite")
+
     def test_sync_now_without_now_uses_the_current_time(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = make_invite_cfg(d)
             with mock.patch.object(invites.core, "Mailer", return_value=FakeMailer()):
                 ok, _ = invites.sync_now(cfg, ["nobody"])
             self.assertTrue(ok)
-            self.assertEqual(core.load_json(cfg["state_file"]), {"invites": {}})
+            self.assertEqual(core.load_json(cfg["state_file"]), {"invites": {}, "history": []})

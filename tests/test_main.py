@@ -156,6 +156,46 @@ class RunTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("invites: error: boom", kuma_push.call_args[0][2])
 
+    def test_run_passes_the_shared_history_list_to_the_module_context(self):
+        cfg = self._cfg()
+        captured = {}
+        real_run = cli.MODULES["odpad"].run
+
+        def spy_run(ctx):
+            result = real_run(ctx)  # the real module records its own admin_mail of a failed table refresh
+            captured["history"] = list(ctx.history)
+            return result
+
+        with mock.patch.dict(cli.MODULES, {"odpad": mock.Mock(run=spy_run, key="odpad")}, clear=False):
+            cli.run(cfg, Args(now="2026-12-09T10:00"))
+        state = core.load_json(cfg["state_file"])
+        self.assertEqual(captured["history"], state["history"])  # the same list ends up in state.json
+        self.assertTrue(state["history"])
+
+    def test_run_keeps_the_history_recorded_during_the_run(self):
+        cfg = self._cfg()
+
+        def spy_run(ctx):
+            ctx.admin_mail("Subject", "Body")
+            return True, []
+
+        with mock.patch.dict(cli.MODULES, {"odpad": mock.Mock(run=spy_run, key="odpad")}, clear=False):
+            cli.run(cfg, Args(now="2026-12-09T10:00"))
+        state = core.load_json(cfg["state_file"])
+        self.assertEqual(len(state["history"]), 1)
+        self.assertEqual(state["history"][0]["channel"], "admin")
+        self.assertTrue(state["history"][0]["ok"])
+
+    def test_run_trims_history_down_to_history_max(self):
+        cfg = self._cfg()
+        core.save_json(cfg["state_file"], {"history": [{"i": i} for i in range(core.HISTORY_MAX + 10)]})
+        with mock.patch.dict(cli.MODULES, {"odpad": mock.Mock(run=mock.Mock(return_value=(True, [])),
+                                                               key="odpad")}, clear=False):
+            cli.run(cfg, Args(now="2026-12-09T10:00"))
+        state = core.load_json(cfg["state_file"])
+        self.assertEqual(len(state["history"]), core.HISTORY_MAX)
+        self.assertEqual(state["history"][-1], {"i": core.HISTORY_MAX + 9})
+
     def test_run_pushes_kuma_with_down_status_on_failure(self):
         cfg = self._cfg()
         with mock.patch.dict(cli.MODULES, {"odpad": mock.Mock(

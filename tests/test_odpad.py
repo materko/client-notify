@@ -1588,6 +1588,31 @@ class RunFeatureTests(unittest.TestCase):
         self.assertIn("1 reminder mail(s)", notes)
         self.assertEqual(mailer.sent[0][0], "jan@example.com")
 
+    def test_sends_due_reminder_records_an_ok_email_entry_in_the_history(self):
+        cfg = make_cfg(self.tmp.name, sheets_enabled=False)
+        add_recipient(cfg, "jan@example.com", {"types": ["bio"],
+                                                "reminders": [{"days_before": 1, "at": "18:00"}]})
+        ctx = make_ctx(cfg, {}, dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), FakeMailer())
+        odpad.run_feature(ctx)
+        entries = [e for e in ctx.history if e["channel"] == "email"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["to"], "jan@example.com")
+        self.assertTrue(entries[0]["ok"])
+
+    def test_a_failing_reminder_mail_records_a_failed_email_entry(self):
+        cfg = make_cfg(self.tmp.name, sheets_enabled=False)
+        add_recipient(cfg, "jan@example.com", {"types": ["bio"],
+                                                "reminders": [{"days_before": 1, "at": "18:00"}]})
+        mailer = FakeMailer()
+        mailer.fail = True
+        ctx = make_ctx(cfg, {}, dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), mailer)
+        ok, notes = odpad.run_feature(ctx)
+        self.assertFalse(ok)
+        entries = [e for e in ctx.history if e["channel"] == "email"]
+        self.assertEqual(len(entries), 1)
+        self.assertFalse(entries[0]["ok"])
+        self.assertIn("SMTP 421 service not available", entries[0]["error"])
+
     def _push_ctx(self, topic="cn-topic1", now=None):
         cfg = make_cfg(self.tmp.name, sheets_enabled=False)
         add_recipient(cfg, "jan@example.com", {"types": ["bio"],
@@ -1604,6 +1629,23 @@ class RunFeatureTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("1 push(es)", notes)
         self.assertEqual(ctx.pusher.sent[0][0], "cn-topic1")
+
+    def test_sends_due_push_records_an_ok_push_entry_in_the_history(self):
+        ctx = self._push_ctx()
+        odpad.run_feature(ctx)
+        entries = [e for e in ctx.history if e["channel"] == "push"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["to"], "jan@example.com")
+        self.assertTrue(entries[0]["ok"])
+
+    def test_push_failure_records_a_failed_push_entry_in_the_history(self):
+        ctx = self._push_ctx()
+        ctx.pusher.fail = True
+        odpad.run_feature(ctx)
+        entries = [e for e in ctx.history if e["channel"] == "push"]
+        self.assertEqual(len(entries), 1)
+        self.assertFalse(entries[0]["ok"])
+        self.assertIn("ntfy 500 Internal Server Error", entries[0]["error"])
 
     def test_sent_push_key_is_stored_with_push_suffix(self):
         ctx = self._push_ctx()

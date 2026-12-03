@@ -275,6 +275,19 @@ class NavLinksTests(WebTestCase):
         html = self.web.nav_links(self.ident(True), "Chyba")
         self.assertIn('<a href="/" class="on" aria-current="page">', html)
 
+    def test_admin_gets_a_logy_link(self):
+        html = self.web.nav_links(self.ident(True), "Moje nastavenia")
+        self.assertIn('<a href="/admin/logs">Logy</a>', html)
+
+    def test_non_admin_has_no_logy_link(self):
+        html = self.web.nav_links(self.ident(False), "Moje nastavenia")
+        self.assertNotIn("Logy", html)
+
+    def test_logy_page_marks_the_logy_link(self):
+        html = self.web.nav_links(self.ident(True), "Logy")
+        self.assertIn('<a href="/admin/logs" class="on" aria-current="page">Logy</a>', html)
+        self.assertIn('<a href="/">Moje nastavenia</a>', html)
+
 
 class PageAndFormHtmlMoreTests(WebTestCase):
     def test_recipient_form_admin_view_has_username_field(self):
@@ -1130,6 +1143,80 @@ class AdminSettingsTests(WebTestCase):
         self.assertEqual(status, "502 Bad Gateway")
 
 
+# -------------------------------------------------------------------- logy
+
+class LogTimeTests(WebTestCase):
+    def test_formats_an_isoformat_timestamp(self):
+        self.assertEqual(self.web.log_time("2026-12-03T20:05:00+01:00"), "3.12.2026 20:05")
+
+    def test_empty_value_gives_a_dash(self):
+        self.assertEqual(self.web.log_time(""), "–")
+
+    def test_none_gives_a_dash(self):
+        self.assertEqual(self.web.log_time(None), "–")
+
+    def test_text_that_is_not_a_timestamp_is_returned_as_is(self):
+        self.assertEqual(self.web.log_time("not-a-date"), "not-a-date")
+
+
+class ViewLogsTests(WebTestCase):
+    def state_path(self):
+        return os.path.join(self.tmp.name, "state.json")
+
+    def write_history(self, history):
+        core.save_json(self.state_path(), {"history": history})
+
+    def test_requires_admin(self):
+        status, _, _ = self.call("GET", "/admin/logs", user="eva")
+        self.assertEqual(status, "403 Forbidden")
+
+    def test_without_history_shows_the_empty_message(self):
+        status, _, body = self.call("GET", "/admin/logs", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("Zatiaľ neodišla žiadna notifikácia.", body)
+
+    def test_shows_the_newest_entry_first(self):
+        self.write_history([
+            {"at": "2026-12-01T10:00:00+01:00", "channel": "email", "to": "a@b.cd", "what": "Older", "ok": True},
+            {"at": "2026-12-02T10:00:00+01:00", "channel": "email", "to": "a@b.cd", "what": "Newer", "ok": True},
+        ])
+        status, _, body = self.call("GET", "/admin/logs", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertLess(body.index("Newer"), body.index("Older"))
+
+    def test_limits_the_rows_to_log_rows(self):
+        self.write_history([{"at": "2026-12-01T10:00:00+01:00", "channel": "email", "to": "a@b.cd",
+                             "what": f"n{i}", "ok": True} for i in range(self.web.LOG_ROWS + 5)])
+        status, _, body = self.call("GET", "/admin/logs", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(body.count("<tr><td"), self.web.LOG_ROWS)
+
+    def test_shows_the_name_and_email_of_a_known_recipient(self):
+        self.write_raw_config({"recipients": [{"id": "jan1", "email": "jan@example.com", "name": "Ján"}]})
+        self.write_history([{"at": "2026-12-01T10:00:00+01:00", "channel": "email",
+                             "to": "jan@example.com", "what": "Subject", "ok": True}])
+        status, _, body = self.call("GET", "/admin/logs", user="morky", groups="admins")
+        self.assertIn(">Ján<small class=\"muted\">jan@example.com</small></td>", body)
+
+    def test_shows_just_the_address_for_an_unknown_recipient(self):
+        self.write_history([{"at": "2026-12-01T10:00:00+01:00", "channel": "email",
+                             "to": "stranger@x.cd", "what": "Subject", "ok": True}])
+        status, _, body = self.call("GET", "/admin/logs", user="morky", groups="admins")
+        self.assertIn('data-label="Komu">stranger@x.cd</td>', body)
+
+    def test_shows_ok_state(self):
+        self.write_history([{"at": "2026-12-01T10:00:00+01:00", "channel": "email",
+                             "to": "a@b.cd", "what": "Subject", "ok": True}])
+        status, _, body = self.call("GET", "/admin/logs", user="morky", groups="admins")
+        self.assertIn('<span class="ok">odoslané</span>', body)
+
+    def test_shows_failed_state_with_the_error(self):
+        self.write_history([{"at": "2026-12-01T10:00:00+01:00", "channel": "email", "to": "a@b.cd",
+                             "what": "Subject", "ok": False, "error": "OSError: boom"}])
+        status, _, body = self.call("GET", "/admin/logs", user="morky", groups="admins")
+        self.assertIn('<span class="bad">zlyhalo</span><small class="muted">OSError: boom</small>', body)
+
+
 # --------------------------------------------------------------- mobil (ntfy)
 
 class ViewSettingsMobilTests(WebTestCase):
@@ -1250,25 +1337,59 @@ class AdminPermissionsTests(WebTestCase):
         ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
         html = self.web.recipient_form(ident, self.web.read_raw(), {"id": "x", "email": "a@b.cd"}, admin_view=True)
         self.assertIn('id="tab_page_povolenia" value="povolenia" checked', html)
-        self.assertLess(html.index('for="tab_page_povolenia"'), html.index('for="tab_page_terminy"'))
+        self.assertLess(html.index('for="tab_page_povolenia"'), html.index('for="tab_page_kontakt"'))
         self.assertIn("Najprv zaškrtnite moduly a funkcionality v tabe Povolenia a uložte.", html)
         self.assertNotIn("m_odpad_chorvatsky_grob_", html)
+        self.assertNotIn('id="tab_page_terminy"', html)
+        self.assertNotIn('id="tab_page_odbery"', html)
 
-    def test_admin_own_form_shows_every_enabled_obec(self):
+    def test_admin_own_form_shows_only_the_allowed_obec_and_no_permissions_tab(self):
         ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
-        html = self.web.recipient_form(ident, self.web.read_raw(), {"id": "x", "email": "a@b.cd"}, admin_view=False)
+        r = {"id": "m1", "email": "a@b.cd", "allowed": {"odpad": ["zohor"]}}
+        html = self.web.recipient_form(ident, self.web.read_raw(), r, admin_view=False)
         self.assertIn("m_odpad_zohor_", html)
+        self.assertNotIn("m_odpad_chorvatsky_grob_", html)
         self.assertNotIn('id="tab_page_povolenia"', html)
 
-    def test_admin_own_save_adds_subscribed_obec_to_allowed(self):
-        status, _, _ = self.call("POST", "/save", user="morky", groups="admins", form={
-            "email": "morky@example.com", "enabled": "on",
+    def test_admin_own_save_keeps_allowed_unchanged_and_ignores_a_not_allowed_obec(self):
+        self.write_raw_config({"recipients": [
+            {"id": "m1", "username": "morky", "email": "morky@example.com", "subscriptions": {},
+             "allowed": {"odpad": ["zohor"]}}]})
+        status, _, body = self.call("POST", "/save", user="morky", groups="admins", form={
+            "id": "m1", "email": "morky@example.com", "enabled": "on",
             "m_odpad_chorvatsky_grob_type_bio": "on", "m_odpad_chorvatsky_grob_collection_at": "05:00",
-            "m_odpad_chorvatsky_grob_ch_email": "on", "m_odpad_chorvatsky_grob_rem_days_0": "1", "m_odpad_chorvatsky_grob_rem_at_0": "18:00"})
-        self.assertEqual(status, "303 See Other")
+            "m_odpad_zohor_type_plast": "on", "m_odpad_zohor_collection_at": "06:00",
+            "m_odpad_zohor_ch_email": "on", "m_odpad_zohor_rem_days_0": "1", "m_odpad_zohor_rem_at_0": "18:00"})
+        self.assertEqual(status, "303 See Other", body)
+        r = self.read_raw_config()["recipients"][0]
+        self.assertEqual(r["allowed"], {"odpad": ["zohor"]})
+        self.assertEqual(list(r["subscriptions"]["odpad"]), ["zohor"])
+
+    def test_admin_own_save_without_permissions_adds_no_allowed_and_no_subscription(self):
+        status, _, body = self.call("POST", "/save", user="morky", groups="admins", form={
+            "email": "morky@example.com", "enabled": "on",
+            "m_odpad_chorvatsky_grob_type_bio": "on", "m_odpad_chorvatsky_grob_collection_at": "05:00"})
+        self.assertEqual(status, "303 See Other", body)
         raw = self.read_raw_config()
         r = next(x for x in raw["recipients"] if x["email"] == "morky@example.com")
-        self.assertEqual(r["allowed"]["odpad"], ["chorvatsky_grob"])
+        self.assertNotIn("allowed", r)
+        self.assertEqual(r["subscriptions"], {})
+
+    def test_admin_own_note_without_permissions_links_to_the_permissions_tab_of_the_own_user(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
+        r = {"id": "m1", "email": "morky@example.com"}
+        html = self.web.recipient_form(ident, self.web.read_raw(), r, admin_view=False)
+        self.assertIn('href="/admin/user?id=m1&amp;tab=povolenia"', html)
+        self.assertNotIn('id="tab_page_povolenia"', html)
+        self.assertIn('id="tab_page_kontakt" value="kontakt" checked', html)
+
+    def test_user_note_and_default_tab_without_permissions(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "eva", "HTTP_REMOTE_GROUPS": ""})
+        raw = self.web.read_raw()
+        html = self.web.recipient_form(ident, raw, {"id": "x", "email": "a@b.cd"}, admin_view=False)
+        self.assertIn("Admin vám zatiaľ nepovolil žiadne upozornenia.", html)
+        self.assertIn('id="tab_page_kontakt" value="kontakt" checked', html)
+        self.assertNotIn('id="tab_page_povolenia"', html)
 
 
 # ------------------------------------------------------------------------ app
@@ -1659,13 +1780,24 @@ class ModulePermissionTests(WebTestCase):
             self.assertEqual(self.web.drop_unallowed(r, cfg), ["Bez funkcionalít"])
             self.assertEqual(r["subscriptions"], {})
 
-    def test_admin_own_save_allows_a_module_without_features(self):
+    def test_admin_own_save_ignores_a_module_without_permission(self):
         plain = PlainModule()
         with mock.patch.dict(self.web.MODULES, {"plain": plain}):
             cfg = self.cfg()
             r = self.web.recipient_from_form({"email": "m@example.com", "m_plain_x": "on"}, {"id": "m"}, cfg,
                                              admin_view=False, admin=True)
+        self.assertNotIn("allowed", r)
+        self.assertEqual(r["subscriptions"], {})
+
+    def test_admin_own_save_keeps_a_module_without_features_when_already_allowed(self):
+        plain = PlainModule()
+        with mock.patch.dict(self.web.MODULES, {"plain": plain}):
+            cfg = self.cfg()
+            old = {"id": "m", "allowed": {"plain": []}}
+            r = self.web.recipient_from_form({"email": "m@example.com", "m_plain_x": "on"}, old, cfg,
+                                             admin_view=False, admin=True)
         self.assertEqual(r["allowed"], {"plain": []})
+        self.assertEqual(r["subscriptions"], {"plain": {"x": 1}})
 
 
 class InviteSyncLaterTests(WebTestCase):
