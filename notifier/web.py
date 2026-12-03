@@ -389,6 +389,12 @@ a{color:var(--brand)}
 .nav a.on{background:var(--brand-soft);color:var(--brand)}
 .who{order:2;margin-left:auto;color:var(--muted);font-size:.88rem;white-space:nowrap}
 .navbtn{display:none}
+dialog.confirm{border:0;border-radius:14px;padding:1.2rem 1.3rem 1rem;max-width:min(26rem,calc(100vw - 2rem));
+background:var(--card);color:var(--text);box-shadow:0 20px 50px rgba(0,0,0,.3)}
+dialog.confirm::backdrop{background:rgba(0,0,0,.45)}
+dialog.confirm p{margin:0 0 .5rem}dialog.confirm .c-q{font-weight:600;font-size:1.05rem}
+.c-act{display:flex;gap:.6rem;justify-content:flex-end;margin-top:1rem}
+.c-act .c-ok{background:var(--danger);color:#fff;border-color:var(--danger)}.c-act .c-ok:hover{background:var(--danger);filter:brightness(1.1)}
 .who b{display:inline-block;padding:.15rem .5rem;margin-left:.3rem;border-radius:999px;background:var(--brand-soft);color:var(--brand);font-size:.75rem}
 main{max-width:1040px;margin:0 auto;padding:clamp(1rem,3vw,2rem) clamp(.8rem,3vw,1.5rem) 5rem}
 h1{font-size:clamp(1.4rem,3.5vw,1.9rem);line-height:1.2;margin:.2rem 0 1.2rem}
@@ -513,6 +519,20 @@ def nav_links(ident, title):
 # Warn before leaving a page with unsaved changes in a form with data-guard.
 # - The script compares the form with its state at load time, so undoing a change clears the warning.
 # - The tab radios (tab_*) do not count as changes. A page with errors starts as changed (the input is not saved).
+# A form with data-confirm opens the confirm dialog before it is sent (fallback: the browser confirm).
+CONFIRM_HTML = """<dialog id="confirm" class="confirm" aria-labelledby="confirm-q"><form method="dialog">
+<p id="confirm-q" class="c-q"></p><p class="c-d muted"></p><p class="muted">Táto akcia sa nedá vrátiť.</p>
+<div class="c-act"><button value="no" class="secondary" autofocus>Zrušiť</button><button value="yes" class="danger c-ok">Zmazať</button></div>
+</form></dialog>"""
+CONFIRM_JS = """(()=>{const d=document.getElementById('confirm');let f=null;
+document.addEventListener('submit',e=>{const t=e.target;if(!t.dataset||!t.dataset.confirm)return;
+if(!d||!d.showModal){if(!confirm(t.dataset.confirm))e.preventDefault();return;}
+e.preventDefault();f=t;d.querySelector('.c-q').textContent=t.dataset.confirm;
+d.querySelector('.c-d').textContent=t.dataset.detail||'';d.querySelector('.c-ok').textContent=t.dataset.okLabel||'Potvrdiť';
+d.returnValue='';d.showModal();},true);
+if(d){d.addEventListener('close',()=>{if(d.returnValue==='yes'&&f)f.submit();f=null;});
+d.addEventListener('click',e=>{if(e.target===d)d.close('no');});}})();"""
+
 GUARD_JS = """(()=>{const fs=[...document.querySelectorAll('form[data-guard]')];if(!fs.length)return;
 const snap=f=>JSON.stringify([...new FormData(f)].filter(([k])=>!k.startsWith('tab_')));
 const start=new Map(fs.map(f=>[f,document.querySelector('.err')?null:snap(f)]));let leaving=false;
@@ -535,6 +555,8 @@ def page(ident, title, body, msg="", errors=()):
     menu_button = ('<input type="checkbox" id="navt" class="navt" hidden>'
                    '<label for="navt" class="navbtn" aria-label="Menu" title="Menu">☰</label>' if ident.admin else "")
     script = f"<script>{GUARD_JS}</script>" if "data-guard" in body else ""
+    if "data-confirm" in body:
+        script += f"{CONFIRM_HTML}<script>{CONFIRM_JS}</script>"
     return f"""<!doctype html><html lang="sk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#166534">
@@ -883,7 +905,7 @@ def view_users(ident, raw, query):
         rows += f"""<tr><td data-label="Login" class="u-login">{esc(r.get("username", "–"))}</td><td data-label="E-mail" class="u-mail">{esc(r.get("email"))}</td>
 <td data-label="Meno" class="u-name">{esc(r.get("name", ""))}</td><td data-label="Odber" class="u-subs">{esc(subs)}</td><td data-label="Aktívny" class="{"u-on" if on else "u-off"}">{"áno" if on else "nie"}</td>
 <td data-label="" class="act"><div class="row-actions"><a class="btn secondary" href="/admin/user?id={esc(r["id"])}">Upraviť</a>
-<form class="inline" method="post" action="/admin/users/delete" onsubmit="return confirm('Zmazať {esc(r.get("email"))}?')">
+<form class="inline" method="post" action="/admin/users/delete" data-confirm="Naozaj chcete zmazať používateľa {esc(r.get("name") or r.get("email"))}?" data-detail="{esc(r.get("email"))}" data-ok-label="Zmazať">
 {hidden("csrf", csrf_token(ident.user))}{hidden("id", r["id"])}<button type="submit" class="danger">Zmazať</button></form></div></td></tr>"""
     add_open = " open" if not raw["recipients"] else ""  # without users the form is open at once
     body = f"""<details class="add"{add_open}><summary class="btn">+ Pridať používateľa</summary>

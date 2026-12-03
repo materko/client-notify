@@ -1721,9 +1721,37 @@ class RecipientFormTabsTests(WebTestCase):
         self.assertEqual(status, "303 See Other")
         self.assertTrue(loc.startswith("/?tab=kontakt&msg="), loc)
 
-    def test_page_without_a_guarded_form_has_no_script(self):
+    def test_page_without_a_guarded_form_has_no_guard_script(self):
         _, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertNotIn("beforeunload", body)
+
+    def test_page_without_any_form_script_has_no_script(self):
+        _, _, body = self.call("GET", "/admin/logs", user="morky", groups="admins")
         self.assertNotIn("<script>", body)
+        self.assertNotIn('<dialog id="confirm"', body)
+
+    def test_delete_user_asks_in_the_confirm_dialog(self):
+        self.write_raw_config({"recipients": [{"id": "r1", "email": "eva@example.com", "name": "Eva", "subscriptions": {}}]})
+        _, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertIn('data-confirm="Naozaj chcete zmazať používateľa Eva?" data-detail="eva@example.com" '
+                      'data-ok-label="Zmazať"', body)
+        self.assertNotIn("onsubmit=\"return confirm('Zmazať", body)
+        self.assertIn('<dialog id="confirm" class="confirm"', body)
+        self.assertIn("Táto akcia sa nedá vrátiť.", body)
+        self.assertIn(self.web.CONFIRM_JS, body)
+
+    def test_delete_confirm_falls_back_to_the_email_without_a_name(self):
+        self.write_raw_config({"recipients": [{"id": "r1", "email": "jan@example.com", "subscriptions": {}}]})
+        _, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertIn('data-confirm="Naozaj chcete zmazať používateľa jan@example.com?"', body)
+
+    def test_confirm_script_sends_the_form_only_after_yes(self):
+        js = self.web.CONFIRM_JS
+        self.assertIn("e.preventDefault();f=t;", js)
+        self.assertIn("if(d.returnValue==='yes'&&f)f.submit();", js)
+        self.assertIn("if(!confirm(t.dataset.confirm))e.preventDefault();", js)  # fallback without <dialog>
+        self.assertIn('<button value="no" class="secondary" autofocus>Zrušiť</button>', self.web.CONFIRM_HTML)
+        self.assertIn("dialog.confirm::backdrop", self.web.CSS)
 
     def test_guard_script_opens_the_tab_of_an_invalid_field(self):
         self.assertIn("addEventListener('invalid'", self.web.GUARD_JS)
