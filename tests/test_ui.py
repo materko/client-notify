@@ -110,3 +110,48 @@ class NumberFieldTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TabsTests(unittest.TestCase):
+    ITEMS = [("a", "Alfa", "<p>A</p>", ""), ("b", "Beta", "<p>B</p>", "ok"), ("c", "Gama", "<p>C</p>", "err")]
+
+    def test_empty_without_items(self):
+        self.assertEqual(ui.tabs("g", []), "")
+
+    def test_first_tab_is_active_by_default_and_for_an_unknown_key(self):
+        for active in (None, "zzz"):
+            html = ui.tabs("g", self.ITEMS, active)
+            self.assertIn('id="tab_g_a" value="a" checked', html)
+            self.assertEqual(html.count(" checked"), 1)
+
+    def test_the_active_tab_is_checked(self):
+        html = ui.tabs("g", self.ITEMS, "b")
+        self.assertIn('id="tab_g_b" value="b" checked', html)
+        self.assertNotIn('id="tab_g_a" value="a" checked', html)
+
+    def test_every_panel_stays_in_the_page(self):
+        html = ui.tabs("g", self.ITEMS)
+        for key, _, body, _ in self.ITEMS:
+            self.assertIn(f'<section class="tab-p" data-tab="{key}"', html)
+            self.assertIn(body, html)
+
+    def test_badges_and_labels(self):
+        html = ui.tabs("g", self.ITEMS)
+        self.assertIn('<label for="tab_g_a" class="tab-l">Alfa</label>', html)
+        self.assertIn('<span class="tab-b tab-b-ok" title="aktívne">✓</span>', html)
+        self.assertIn('<span class="tab-b tab-b-err" title="chyba">!</span>', html)
+
+    def test_generated_css_shows_the_checked_panel(self):
+        html = ui.tabs("g", self.ITEMS)
+        self.assertIn('#tab_g_b:checked~.tab-ps>[data-tab="b"]{display:block}', html)
+        self.assertIn('#tab_g_b:focus-visible~.tab-bar>[for="tab_g_b"]', html)
+
+    def test_radio_name_and_title_are_escaped(self):
+        html = ui.tabs("g", [("k", "<x>", "", "")])
+        self.assertIn('name="tab_g"', html)
+        self.assertIn("&lt;x&gt;", html)
+
+    def test_badges_have_a_sign_and_a_text(self):
+        self.assertEqual(set(ui.BADGES), {"ok", "off", "err"})
+        for sign, text in ui.BADGES.values():
+            self.assertTrue(sign and text)

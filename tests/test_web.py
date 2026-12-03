@@ -226,6 +226,28 @@ class PageAndFormHtmlTests(WebTestCase):
         self.assertEqual(status, "200 OK")
         self.assertRegex(body, r'action="/admin/users/add"><input type="hidden"[^>]*><fieldset><legend>Nový používateľ</legend>')
 
+    def test_upcoming_table_keeps_date_place_and_source_on_one_line(self):
+        self.assertIn("@media (min-width:641px){td.nw{white-space:nowrap}}", self.web.CSS)
+        item = {"date": dt.date(2026, 12, 10), "place": "Zohor", "place_color": "#7c3aed", "what": "Plast",
+                "color": "#facc15", "source": "PDF", "module": "Vývoz odpadu"}
+        with mock.patch.object(self.web, "upcoming_items", return_value=[item]), \
+                mock.patch.object(self.web.core, "recipient_errors", return_value=[]):
+            html = self.web.upcoming(self.web.read_raw(), {"subscriptions": {"odpad": {}}})
+        self.assertIn('<td data-label="Dátum" class="nw">štvrtok 10.12.2026</td>', html)
+        self.assertIn('<td data-label="Kde" class="nw"><span class="pill" style="--c:#7c3aed">Zohor</span></td>', html)
+        self.assertIn('<span class="what"><span class="dot" style="--c:#facc15" aria-hidden="true"></span>Plast</span>', html)
+        self.assertIn('<small class="muted">Vývoz odpadu</small>', html)
+        self.assertIn('<td data-label="Zdroj" class="nw muted">PDF</td>', html)
+
+    def test_upcoming_table_shows_the_module_when_the_place_is_empty(self):
+        item = {"date": dt.date(2026, 12, 10), "place": "", "place_color": "", "what": "X",
+                "color": "", "source": "", "module": "Modul"}
+        with mock.patch.object(self.web, "upcoming_items", return_value=[item]), \
+                mock.patch.object(self.web.core, "recipient_errors", return_value=[]):
+            html = self.web.upcoming(self.web.read_raw(), {"subscriptions": {"odpad": {}}})
+        self.assertIn('<span class="pill" style="--c:#637069">Modul</span>', html)
+        self.assertNotIn('class="dot"', html)
+
     def test_css_clears_the_floated_legend_for_every_following_element(self):
         self.assertIn("legend~*{clear:both}", self.web.CSS)
 
@@ -464,7 +486,17 @@ class CalendarHtmlTests(WebTestCase):
         html = self.web.calendar_html(ident, raw, r, False)
         self.assertIn("https://cn.example.com/cal/tok123.ics", html)
         self.assertIn("webcal://cn.example.com/cal/tok123.ics", html)
-        self.assertIn('action="/calendar/new"', html)
+        self.assertIn('<button type="submit" class="secondary" form="calnew">', html)
+        self.assertNotIn("<form", html)  # the panel is inside the main form, forms must not nest
+
+    def test_calendar_form_is_a_separate_form_with_a_confirm(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "jan"})
+        html = self.web.calendar_form(ident, {"id": "x1"}, True)
+        self.assertTrue(html.startswith('<form id="calnew" method="post" action="/calendar/new"'))
+        self.assertIn("confirm(", html)
+        self.assertIn('name="id" value="x1"', html)
+        self.assertIn('name="admin_view" value="1"', html)
+        self.assertIn('name="csrf"', html)
 
 
 class SaveRecipientCalendarTokenTests(WebTestCase):
@@ -1007,3 +1039,151 @@ class QuietHandlerAndMainTests(WebTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TabHelpersTests(WebTestCase):
+    def test_with_tab_adds_the_tab_to_the_location(self):
+        self.assertEqual(self.web.with_tab("/", "odbery"), "/?tab=odbery")
+        self.assertEqual(self.web.with_tab("/admin/user?id=a1", "kalendar"), "/admin/user?id=a1&tab=kalendar")
+
+    def test_with_tab_ignores_an_empty_or_unsafe_tab(self):
+        self.assertEqual(self.web.with_tab("/", ""), "/")
+        self.assertEqual(self.web.with_tab("/", None), "/")
+        self.assertEqual(self.web.with_tab("/", "x&msg=hack"), "/")
+
+    def test_error_tab_finds_the_tab_of_the_first_problem(self):
+        self.assertEqual(self.web.error_tab(["obec Zohor nie je povolený"]), "povolenia")
+        self.assertEqual(self.web.error_tab(["Formulár (odpad): chýba typ"]), "odbery")
+        self.assertEqual(self.web.error_tab(["a@b: e-mail chýba alebo nie je platný"]), "kontakt")
+
+    def test_channels_used_lists_the_channels_of_all_subscriptions_in_order(self):
+        r = {"subscriptions": {"odpad": {
+            "zohor": {"types": ["plast"], "channels": ["calendar", "email"]},
+            "chorvatsky_grob": {"types": ["bio"]},
+            "empty": {"types": [], "channels": ["invite"]}}}}
+        self.assertEqual(self.web.channels_used(r), ["E-mail", "Kalendár (odkaz)"])
+
+    def test_channels_used_reads_a_module_without_features(self):
+        self.assertEqual(self.web.channels_used({"subscriptions": {"x": {"types": ["a"], "channels": ["invite"]}}}),
+                         ["Pozvánka do kalendára (e-mail)"])
+        self.assertEqual(self.web.channels_used({}), [])
+
+    def test_pill_escapes_and_uses_a_default_colour(self):
+        self.assertEqual(self.web.pill("<b>", ""), '<span class="pill" style="--c:#637069">&lt;b&gt;</span>')
+        self.assertIn("--c:#123456", self.web.pill("A", "#123456"))
+
+    def test_dot_is_empty_without_a_colour(self):
+        self.assertEqual(self.web.dot(""), "")
+        self.assertEqual(self.web.dot("#fff"), '<span class="dot" style="--c:#fff" aria-hidden="true"></span>')
+
+
+class SummaryAndItemsTests(WebTestCase):
+    ITEM = {"date": dt.date.today() + dt.timedelta(days=1), "place": "Zohor", "place_color": "#7c3aed",
+            "what": "Plast", "color": "#facc15", "source": "PDF", "module": "Vývoz odpadu"}
+
+    def test_summary_is_empty_without_subscriptions_or_with_errors(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        self.assertEqual(self.web.summary_html(cfg, {"subscriptions": {}}), "")
+        with mock.patch.object(self.web.core, "recipient_errors", return_value=["x"]):
+            self.assertEqual(self.web.summary_html(cfg, {"subscriptions": {"odpad": {}}}), "")
+
+    def test_summary_shows_the_next_date_places_and_channels(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        r = {"subscriptions": {"odpad": {"zohor": {"types": ["plast"], "channels": ["email", "invite"]}}}}
+        with mock.patch.object(self.web, "upcoming_items", return_value=[self.ITEM]), \
+                mock.patch.object(self.web.core, "recipient_errors", return_value=[]):
+            html = self.web.summary_html(cfg, r)
+        self.assertIn("<b>Zajtra</b>", html)
+        self.assertIn('<span class="pill" style="--c:#7c3aed">Zohor</span>', html)
+        self.assertIn("Plast", html)
+        self.assertIn("E-mail, Pozvánka do kalendára (e-mail)", html)
+        self.assertEqual(html.count('class="card"'), 3)
+
+    def test_summary_without_dates_shows_a_note_and_the_module_summary(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        r = {"subscriptions": {"odpad": {}}}
+        with mock.patch.object(self.web, "upcoming_items", return_value=[]), \
+                mock.patch.object(self.web.core, "recipient_errors", return_value=[]), \
+                mock.patch.object(self.web.MODULES["odpad"], "summary", return_value="Súhrn"):
+            html = self.web.summary_html(cfg, r)
+        self.assertIn("Žiadny termín v najbližších 30 dňoch.", html)
+        self.assertIn("Súhrn", html)
+        self.assertIn("<p>–</p>", html)
+
+    def test_upcoming_items_adds_the_module_title_and_sorts(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        later = dict(self.ITEM, date=self.ITEM["date"] + dt.timedelta(days=3))
+        rows = [{k: v for k, v in x.items() if k != "module"} for x in (later, self.ITEM)]
+        with mock.patch.object(self.web.MODULES["odpad"], "upcoming_detail", return_value=rows) as ud:
+            items = self.web.upcoming_items(cfg, {"subscriptions": {"odpad": {}, "unknown": {}}}, 30)
+        self.assertEqual([i["date"] for i in items], [self.ITEM["date"], later["date"]])
+        self.assertEqual(items[0]["module"], self.web.MODULES["odpad"].title)
+        self.assertEqual(ud.call_args.args[3], 30)
+
+
+class RecipientFormTabsTests(WebTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "subscriptions": {},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}]})
+
+    def test_own_page_has_tabs_guard_and_opens_the_subscriptions_tab_first(self):
+        status, _, body = self.call("GET", "/", user="eva")
+        self.assertEqual(status, "200 OK")
+        for key in ("terminy", "odbery", "kontakt"):
+            self.assertIn(f'id="tab_page_{key}"', body)
+        self.assertIn('id="tab_page_odbery" value="odbery" checked', body)
+        self.assertNotIn('id="tab_page_povolenia"', body)
+        self.assertIn('<form method="post" action="/save" data-guard>', body)
+        self.assertIn("beforeunload", body)
+
+    def test_the_tab_query_opens_that_tab(self):
+        _, _, body = self.call("GET", "/", user="eva", query="tab=kontakt")
+        self.assertIn('id="tab_page_kontakt" value="kontakt" checked', body)
+
+    def test_admin_view_has_the_permissions_tab(self):
+        _, _, body = self.call("GET", "/admin/user", user="morky", groups="admins", query="id=eva1")
+        self.assertIn('id="tab_page_povolenia"', body)
+
+    def test_an_error_opens_the_tab_with_the_error_badge(self):
+        status, _, body = self.call("POST", "/save", user="eva", form={
+            "id": "eva1", "email": "not-an-email", "enabled": "on"})
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn('id="tab_page_kontakt" value="kontakt" checked', body)
+        self.assertRegex(body, r'for="tab_page_kontakt" class="tab-l">Kontakt <span class="tab-b tab-b-err"')
+
+    def test_save_returns_to_the_same_tab(self):
+        status, loc, _ = self.call("POST", "/save", user="eva", form={
+            "id": "eva1", "email": "eva@example.com", "enabled": "on", "tab_page": "kontakt"})
+        self.assertEqual(status, "303 See Other")
+        self.assertTrue(loc.startswith("/?tab=kontakt&msg="), loc)
+
+    def test_page_without_a_guarded_form_has_no_script(self):
+        _, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertNotIn("<script>", body)
+
+    def test_guard_script_opens_the_tab_of_an_invalid_field(self):
+        self.assertIn("addEventListener('invalid'", self.web.GUARD_JS)
+        self.assertIn("filter(([k])=>!k.startsWith('tab_'))", self.web.GUARD_JS)
+
+    def test_css_shows_the_unsaved_changes_note(self):
+        self.assertIn('.dirty .actions::before{content:"Máte neuložené zmeny"', self.web.CSS)
+
+
+class SettingsTabsTests(WebTestCase):
+    def test_settings_page_has_tabs_and_opens_the_tab_from_the_query(self):
+        status, _, body = self.call("GET", "/admin/settings", user="morky", groups="admins", query="tab=smtp")
+        self.assertEqual(status, "200 OK")
+        for key in ("stav", "vseobecne", "smtp", "moduly", "monitoring"):
+            self.assertIn(f'id="tab_settings_{key}"', body)
+        self.assertIn('id="tab_settings_smtp" value="smtp" checked', body)
+        self.assertIn('<form method="post" action="/admin/settings" data-guard>', body)
+
+    def test_settings_save_returns_to_the_same_tab(self):
+        status, loc, body = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
+            "admin_email": "admin@example.com", "smtp_port": "587", "tab_settings": "monitoring",
+            "m_odpad_enabled": "on", **{f"m_odpad_{o}_{k}": v for o in ("chorvatsky_grob", "zohor")
+                                        for k, v in (("pdf_interval_hours", "24"), ("sheets_interval_days", "7"))}})
+        self.assertEqual(status, "303 See Other", body)
+        self.assertTrue(loc.startswith("/admin/settings?tab=monitoring&msg="), loc)

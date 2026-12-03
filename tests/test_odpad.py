@@ -1503,6 +1503,23 @@ class FeatureFormHtmlParseTests(unittest.TestCase):
         sub = odpad.feature_form_parse(self.cal, form, None, prefix)
         self.assertEqual(sub["channels"], ["email", "calendar"])
 
+    def test_form_html_shows_the_invite_channel_checkbox(self):
+        html = odpad.feature_form_html(self.cal, None, "m_odpad_chorvatsky_grob_")
+        self.assertIn('name="m_odpad_chorvatsky_grob_ch_invite"', html)
+
+    def test_form_parse_stores_the_invite_channel(self):
+        prefix = "m_odpad_chorvatsky_grob_"
+        form = {f"{prefix}type_bio": "on", f"{prefix}ch_invite": "on"}
+        sub = odpad.feature_form_parse(self.cal, form, None, prefix)
+        self.assertEqual(sub["channels"], ["invite"])
+
+    def test_form_parse_stores_all_three_channels_in_core_channels_order(self):
+        prefix = "m_odpad_chorvatsky_grob_"
+        form = {f"{prefix}type_bio": "on", f"{prefix}ch_email": "on", f"{prefix}ch_invite": "on",
+                f"{prefix}ch_calendar": "on"}
+        sub = odpad.feature_form_parse(self.cal, form, None, prefix)
+        self.assertEqual(sub["channels"], ["email", "invite", "calendar"])
+
     def test_form_parse_no_channel_checked_gives_empty_list(self):
         prefix = "m_odpad_chorvatsky_grob_"
         form = {f"{prefix}type_bio": "on"}
@@ -1657,6 +1674,16 @@ class FeatureCalendarEventsTests(unittest.TestCase):
         # odpad.Module.calendar_events() (see ModuleCalendarEventsTests).
         sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["calendar"]}
         self.assertTrue(odpad.feature_calendar_events(self.settings, sub, self.now))
+
+    def test_channel_param_selects_the_invite_channel(self):
+        sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["invite"]}
+        self.assertEqual(odpad.feature_calendar_events(self.settings, sub, self.now), [])  # default "calendar"
+        events = odpad.feature_calendar_events(self.settings, sub, self.now, channel="invite")
+        self.assertEqual(len(events), 1)
+
+    def test_calendar_channel_subscription_gives_no_invite_events(self):
+        sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["calendar"]}
+        self.assertEqual(odpad.feature_calendar_events(self.settings, sub, self.now, channel="invite"), [])
 
 
 class FeatureStatusRowsTests(unittest.TestCase):
@@ -1837,7 +1864,7 @@ class ModuleSummaryTests(unittest.TestCase):
 
     def test_summary_shows_the_calendar_channel(self):
         sub = {"zohor": {"types": ["plast"], "channels": ["email", "calendar"]}}
-        self.assertEqual(odpad.Module().summary(sub), "Odpad: Zohor (plast; e-mail, kalendár)")
+        self.assertEqual(odpad.Module().summary(sub), "Odpad: Zohor (plast; e-mail, kalendár (odkaz))")
 
     def test_summary_of_empty_subscription(self):
         self.assertEqual(odpad.Module().summary(None), "Odpad: ")
@@ -1946,6 +1973,16 @@ class ModuleCalendarEventsTests(unittest.TestCase):
             cfg = make_cfg(d)
             self.assertEqual(module.calendar_events(cfg, None, dt.datetime(2026, 12, 1, tzinfo=TZ)), [])
 
+    def test_calendar_events_passes_the_channel_through(self):
+        module = odpad.Module()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            sub = {"chorvatsky_grob": {"types": ["bio"], "channels": ["invite"],
+                                       "reminders": [{"days_before": 1, "at": "18:00"}]}}
+            now = dt.datetime(2026, 12, 1, tzinfo=TZ)
+            self.assertEqual(module.calendar_events(cfg, sub, now), [])  # default channel="calendar"
+            self.assertEqual(len(module.calendar_events(cfg, sub, now, channel="invite")), 1)
+
 
 class ModuleRunIntegrationTests(unittest.TestCase):
     """End-to-end tests of Module.run() with tables disabled and a stable PDF page,
@@ -2040,3 +2077,80 @@ class ModuleRunIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlaceAndLabelTests(unittest.TestCase):
+    CAL = {"types": {"zko": "Zmesový", "plast": "Plast"}, "short_names": {"zko": "ZKO"},
+           "zko": {"areas": {"a1": {"name": "Chorvátsky Grob – pôvodná časť"}, "a2": {"name": "Čierna Voda"}},
+                   "frequencies": {"2w": "každé 2 týždne"}}}
+
+    def test_place_of_adds_the_area_when_the_obec_has_more_areas(self):
+        settings = {"obec": "chorvatsky_grob"}
+        self.assertEqual(odpad.place_of(settings, self.CAL, {"zko": {"area": "a1"}}),
+                         ("Chorvátsky Grob – pôvodná časť", odpad.PLACE_COLORS[0]))
+        self.assertEqual(odpad.place_of(settings, self.CAL, {"zko": {"area": "a2"}}),
+                         ("Chorvátsky Grob · Čierna Voda", odpad.PLACE_COLORS[1]))
+
+    def test_place_of_without_an_area_or_with_one_area_is_the_obec(self):
+        self.assertEqual(odpad.place_of({"obec": "chorvatsky_grob"}, self.CAL, {}),
+                         ("Chorvátsky Grob", odpad.PLACE_COLORS[0]))
+        cal = {"zko": {"areas": {"zohor": {"name": "Zohor"}}}}
+        self.assertEqual(odpad.place_of({"obec": "zohor"}, cal, {"zko": {"area": "zohor"}}),
+                         ("Zohor", odpad.PLACE_COLORS[3]))
+
+    def test_short_label_uses_the_short_name_frequency_and_detail(self):
+        self.assertEqual(odpad.short_label(self.CAL, {"zko": {"frequency": "2w"}}, "zko"), "ZKO · každé 2 týždne")
+        self.assertEqual(odpad.short_label(self.CAL, {}, "zko"), "ZKO")
+        self.assertEqual(odpad.short_label(self.CAL, {}, "plast", "vrecia"), "Plast: vrecia")
+
+
+class UpcomingDetailTests(unittest.TestCase):
+    SUB = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]}
+
+    def test_feature_upcoming_detail_gives_place_colour_and_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            settings = cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]
+            rows = odpad.feature_upcoming_detail(settings, self.SUB, dt.date(2026, 12, 1), 60)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["date"], dt.date(2026, 12, 10))
+        self.assertEqual(row["what"], "BIO")
+        self.assertEqual(row["color"], odpad.TYPE_COLORS["bio"])
+        self.assertTrue(row["place"].startswith("Chorvátsky Grob"))
+        self.assertIn(row["place_color"], odpad.PLACE_COLORS)
+        self.assertTrue(row["source"])
+
+    def test_feature_upcoming_detail_is_empty_without_types_or_when_invalid(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            settings = cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]
+            self.assertEqual(odpad.feature_upcoming_detail(settings, {"types": []}, dt.date(2026, 12, 1), 60), [])
+            self.assertEqual(odpad.feature_upcoming_detail(settings, {"types": ["zko"]}, dt.date(2026, 12, 1), 60), [])
+
+    def test_module_upcoming_detail_respects_features_and_disabled_obce(self):
+        module = odpad.Module()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            sub = {"chorvatsky_grob": self.SUB, "unknown": self.SUB, "zohor": "bad"}
+            self.assertEqual(len(module.upcoming_detail(cfg, sub, dt.date(2026, 12, 1), 60)), 1)
+            self.assertEqual(module.upcoming_detail(cfg, sub, dt.date(2026, 12, 1), 60, features=["zohor"]), [])
+            cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]["enabled"] = False
+            self.assertEqual(module.upcoming_detail(cfg, sub, dt.date(2026, 12, 1), 60), [])
+
+
+class OdpadTabsTests(unittest.TestCase):
+    def test_form_html_has_a_tab_per_obec_and_opens_the_subscribed_one(self):
+        module = odpad.Module()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            sub = {"zohor": {"types": ["plast"]}}
+            html = module.form_html(cfg, sub, "m_odpad_", ["chorvatsky_grob", "zohor"])
+        self.assertIn('id="tab_odpad_obec_chorvatsky_grob"', html)
+        self.assertIn('id="tab_odpad_obec_zohor" value="zohor" checked', html)
+        self.assertRegex(html, r'for="tab_odpad_obec_zohor" class="tab-l">Zohor <span class="tab-b tab-b-ok"')
+
+    def test_settings_html_keeps_the_tab_from_the_form(self):
+        settings = odpad.Module().default_settings()
+        html = odpad.Module().settings_html(settings, {"tab_odpad_settings": "zohor"}, "m_odpad_")
+        self.assertIn('id="tab_odpad_settings_zohor" value="zohor" checked', html)

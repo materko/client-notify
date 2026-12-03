@@ -114,10 +114,34 @@ access_control:
 - Authelia zamietne iných používateľov skôr, ako Sablier kontajner spustí.
 - Web UI kontroluje skupinu aj samo a iným používateľom vráti 403.
 
-### Kalendár (ICS)
+### Spôsoby upozornenia
 
-- Používateľ si v odbere zvolí spôsob upozornenia: e-mail, kalendár alebo oboje.
-- S kalendárom dostane tajný odkaz `https://<doména>/cal/<token>.ics` (Moje nastavenia → Kalendár).
+- Používateľ si v odbere zvolí jeden alebo viac spôsobov upozornenia (`channels`).
+
+| Kľúč | Vo formulári | Obsah |
+|---|---|---|
+| `email` | E-mail | Pripomienka e-mailom v čase pripomienky (predvolené). |
+| `invite` | Pozvánka do kalendára (e-mail) | Pozvánka e-mailom, kalendár príjemcu pridá udalosť sám. |
+| `calendar` | Kalendár (odkaz) | Tajný ICS odkaz, ktorý si používateľ pridá do kalendára. |
+
+### Pozvánka do kalendára (e-mail)
+
+- Každý hodinový beh porovná udalosti na najbližších 60 dní s odoslanými pozvánkami v `state.json` (`invites`).
+- Nová udalosť dostane pozvánku (`METHOD:REQUEST`).
+- Zmenený čas alebo text pošle aktualizáciu s rovnakým UID a vyšším `SEQUENCE`. Kalendár udalosť presunie.
+- Zrušený termín pošle zrušenie (`METHOD:CANCEL`). Kalendár udalosť zmaže.
+- Zrušenie dostanú aj budúce udalosti príjemcu, ktorý zruší tento spôsob, stratí povolenie, je vypnutý alebo zmazaný.
+- Pri zmene e-mailu dostane stará adresa zrušenie a nová adresa pozvánky.
+- Jedna pozvánka je jeden e-mail. Po zapnutí príde naraz pozvánka na každú udalosť v najbližších 60 dňoch.
+- Organizátor pozvánky je adresa odosielateľa zo SMTP (`From`).
+- Google pridá pozvánku sám podľa nastavenia „Pridávať pozvánky do kalendára“ (Nastavenia → Nastavenia udalostí).
+- Upozornenie pri pozvánke určuje kalendár príjemcu, napríklad Google 10 minút pred začiatkom.
+- Odoslanie, ktoré zlyhá, sa zopakuje pri ďalšom behu.
+- Beh s `--module` pozvánky nesynchronizuje.
+
+### Kalendár (ICS odkaz)
+
+- S kalendárom (odkaz) dostane používateľ tajný odkaz `https://<doména>/cal/<token>.ics` (Moje nastavenia → Kalendár).
 - Odkaz vždy vráti aktuálne termíny. Zrušený termín z kalendára zmizne a zmenený termín sa presunie.
 - Udalosť trvá 1 minútu v čase každej pripomienky a má upozornenie na začiatku.
 - Rýchlosť obnovy určuje aplikácia kalendára: Google 8 až 24 hodín, Outlook približne 3 hodiny, Apple podľa nastavenia.

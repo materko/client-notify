@@ -25,6 +25,40 @@ def checkbox(name, label, checked):
     return f'<label><input type="checkbox" name="{esc(name)}"{" checked" if checked else ""}> {esc(label)}</label>'
 
 
+BADGES = {"ok": ("✓", "aktívne"), "off": ("–", "bez odberu"), "err": ("!", "chyba")}
+
+
+def tabs(group, items, active=None):
+    """Return CSS-only tabs. items = [(key, title, html, badge)], badge is "", "ok", "off" or "err".
+
+    - Each tab is a radio input tab_<group>. Inside a form the selected tab goes with the form,
+      so the page can open the same tab again after a save or an error.
+    - Every panel stays in the page, so a form around the tabs sends the inputs of all panels.
+    - Without CSS all panels show one below the other.
+    """
+    if not items:
+        return ""
+    keys = [k for k, *_ in items]
+    active = active if active in keys else keys[0]
+    gid = f"tab_{group}"
+    radios, labels, panels, css = "", "", "", []
+    for key, title, body, badge in items:
+        rid = f"{gid}_{key}"
+        radios += (f'<input type="radio" class="tab-r" name="{esc(gid)}" id="{esc(rid)}" value="{esc(key)}"'
+                   f'{" checked" if key == active else ""}>')
+        mark = ""
+        if badge in BADGES:
+            sign, text = BADGES[badge]
+            mark = f' <span class="tab-b tab-b-{badge}" title="{esc(text)}">{sign}</span>'
+        labels += f'<label for="{esc(rid)}" class="tab-l">{esc(title)}{mark}</label>'
+        panels += f'<section class="tab-p" data-tab="{esc(key)}" aria-label="{esc(title)}">{body}</section>'
+        css.append(f'#{rid}:checked~.tab-ps>[data-tab="{key}"]{{display:block}}'
+                   f'#{rid}:checked~.tab-bar>[for="{rid}"]{{color:var(--brand);border-color:var(--brand)}}'
+                   f'#{rid}:focus-visible~.tab-bar>[for="{rid}"]{{outline:3px solid var(--brand);outline-offset:-3px}}')
+    return (f'<div class="tabs" data-group="{esc(group)}"><style>{"".join(css)}</style>{radios}'
+            f'<div class="tab-bar">{labels}</div><div class="tab-ps">{panels}</div></div>')
+
+
 def reminder_rows(prefix, rems):
     """Return a table with MAX_REMINDERS rows: days before the event and the hour."""
     rems = list(rems or [])

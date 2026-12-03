@@ -7,6 +7,7 @@
 """
 
 import datetime as dt
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -160,7 +161,7 @@ def resolve_config(raw, base):
     return cfg
 
 
-CHANNELS = {"email": "E-mail", "calendar": "Kalendár"}
+CHANNELS = {"email": "E-mail", "invite": "Pozvánka do kalendára (e-mail)", "calendar": "Kalendár (odkaz)"}
 DEFAULT_CHANNELS = ["email"]
 
 
@@ -334,8 +335,12 @@ class Mailer:
                 return f.read().strip()
         return self.cfg.get("password", "")
 
-    def send(self, to, subject, body, html=None):
-        """Send a text mail. With html the mail is multipart/alternative: text first, then HTML."""
+    def send(self, to, subject, body, html=None, calendar=None):
+        """Send a text mail.
+
+        - With html the mail is multipart/alternative: text first, then HTML.
+        - calendar = (method, ics text) adds a text/calendar part: an invitation (REQUEST) or a cancel (CANCEL).
+        """
         msg = EmailMessage()
         msg["From"] = self.cfg["from"]
         msg["To"] = to
@@ -344,8 +349,11 @@ class Mailer:
         msg.set_content(body)
         if html:
             msg.add_alternative(html, subtype="html")
+        if calendar:
+            msg.add_alternative(calendar[1], subtype="calendar", params={"method": calendar[0]})
         if self.dry_run:
             extra = f"\n[HTML časť: {len(html)} znakov]" if html else ""
+            extra += f"\n[Kalendár: {calendar[0]}]" if calendar else ""
             print(f"----- DRY RUN mail to {to}\nSubject: {subject}\n\n{body}{extra}\n-----")
             return
         host, port = self.cfg["host"], int(self.cfg.get("port", 587))
@@ -361,6 +369,29 @@ class Mailer:
                 smtp.login(self.cfg["username"], self._password())
             smtp.send_message(msg)
         log.info("mail sent to=%s subject=%r", to, subject)
+
+
+def recipient_calendar_events(cfg, r, now, channel):
+    """Return the calendar events of every allowed subscription of one recipient with the channel.
+
+    - A disabled recipient has no events.
+    - The uid gets a part from the recipient key, so it is unique in every calendar.
+    """
+    from .modules import MODULES
+    if r.get("enabled", True) is False:
+        return []
+    uid_base = hashlib.sha256(recipient_key(r).encode()).hexdigest()[:12]
+    events = []
+    for key, sub in (r.get("subscriptions") or {}).items():
+        if key not in MODULES or cfg["modules"][key].get("enabled", True) is False:
+            continue
+        m = MODULES[key]
+        feats = allowed_features(r, key, m, cfg["modules"][key])  # only allowed features
+        if feats is not None and not feats:
+            continue
+        for ev in m.calendar_events(cfg, sub, now, feats, channel):
+            events.append(dict(ev, uid=f"{ev['uid']}-{uid_base}@{APP_NAME}"))
+    return events
 
 
 # ---------------------------------------------------------------- module ---
@@ -429,13 +460,22 @@ class Module:
         """
         return []
 
-    def calendar_events(self, cfg, sub, now, features=None):
-        """Return the calendar events of one subscription for the ICS feed of the recipient.
+    def calendar_events(self, cfg, sub, now, features=None, channel="calendar"):
+        """Return the calendar events of one subscription with the channel (calendar = ICS link, invite = e-mail).
 
         - Each event is a dict: uid, start (aware datetime), minutes, summary, description, url.
         - uid is unique inside the subscription and stays the same when only the time changes.
         """
         return []
+
+    def upcoming_detail(self, cfg, sub, today, days, features=None):
+        """Return the next events as dicts for the colour table of the web UI.
+
+        - Keys: date, place, place_color, what, color (colour of the dot), source.
+        - The default takes upcoming() without place and colours.
+        """
+        return [{"date": d, "place": "", "place_color": "", "what": label, "color": "", "source": src}
+                for d, label, src in self.upcoming(cfg, sub, today, days, features)]
 
     # web UI
     def summary(self, sub):

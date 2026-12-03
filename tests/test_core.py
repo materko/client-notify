@@ -6,6 +6,7 @@
 """
 
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ from zoneinfo import ZoneInfo
 from notifier import core
 from notifier.modules import odpad
 from tests._helpers import base_raw_config, write_config
+from tests.test_odpad import add_recipient, make_cfg
 
 TZ = ZoneInfo("Europe/Bratislava")
 
@@ -296,7 +298,7 @@ class ChannelsTests(unittest.TestCase):
     """core.CHANNELS backs the calendar feed (see notifier/ics.py and notifier/web.py)."""
 
     def test_channels_known_set(self):
-        self.assertEqual(set(core.CHANNELS), {"email", "calendar"})
+        self.assertEqual(set(core.CHANNELS), {"email", "invite", "calendar"})
         self.assertEqual(core.DEFAULT_CHANNELS, ["email"])
 
     def test_channels_of_missing_key_defaults_to_email(self):
@@ -337,6 +339,62 @@ class ChannelsTests(unittest.TestCase):
         errors = []
         core.check_channels("who", {"channels": ["email", "calendar"]}, errors)
         self.assertEqual(errors, [])
+
+
+# ---------------------------------------------------------- calendar events
+
+class RecipientCalendarEventsTests(unittest.TestCase):
+    """core.recipient_calendar_events() (moved from web.calendar_events) backs both the ICS
+    feed (channel "calendar", see notifier/web.py) and the invitation mails (channel "invite",
+    see notifier/invites.py)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = make_cfg(self.tmp.name)
+        self.now = dt.datetime(2026, 12, 1, tzinfo=ZoneInfo("Europe/Bratislava"))
+
+    def _sub(self, channel):
+        return {"types": ["bio"], "channels": [channel], "reminders": [{"days_before": 1, "at": "18:00"}]}
+
+    def test_disabled_recipient_gives_no_events(self):
+        add_recipient(self.cfg, "a@b.cd", self._sub("calendar"), enabled=False)
+        r = self.cfg["recipients"][0]
+        self.assertEqual(core.recipient_calendar_events(self.cfg, r, self.now, "calendar"), [])
+
+    def test_events_get_a_recipient_specific_uid_suffix(self):
+        add_recipient(self.cfg, "a@b.cd", self._sub("calendar"))
+        r = self.cfg["recipients"][0]
+        events = core.recipient_calendar_events(self.cfg, r, self.now, "calendar")
+        self.assertEqual(len(events), 1)
+        suffix = hashlib.sha256(core.recipient_key(r).encode()).hexdigest()[:12]
+        self.assertTrue(events[0]["uid"].endswith(f"-{suffix}@{core.APP_NAME}"))
+
+    def test_only_allowed_features_are_included(self):
+        add_recipient(self.cfg, "a@b.cd", self._sub("calendar"))
+        self.cfg["recipients"][0]["allowed"]["odpad"] = []
+        r = self.cfg["recipients"][0]
+        self.assertEqual(core.recipient_calendar_events(self.cfg, r, self.now, "calendar"), [])
+
+    def test_disabled_module_is_skipped(self):
+        add_recipient(self.cfg, "a@b.cd", self._sub("calendar"))
+        self.cfg["modules"]["odpad"]["enabled"] = False
+        r = self.cfg["recipients"][0]
+        self.assertEqual(core.recipient_calendar_events(self.cfg, r, self.now, "calendar"), [])
+
+    def test_channel_selects_only_the_matching_subscription(self):
+        add_recipient(self.cfg, "a@b.cd", self._sub("invite"))
+        r = self.cfg["recipients"][0]
+        self.assertEqual(core.recipient_calendar_events(self.cfg, r, self.now, "calendar"), [])
+        self.assertEqual(len(core.recipient_calendar_events(self.cfg, r, self.now, "invite")), 1)
+
+    def test_channel_is_passed_through_to_module_calendar_events(self):
+        add_recipient(self.cfg, "a@b.cd", self._sub("invite"))
+        r = self.cfg["recipients"][0]
+        with mock.patch.object(odpad.Module, "calendar_events", return_value=[]) as cal:
+            core.recipient_calendar_events(self.cfg, r, self.now, "invite")
+        cal.assert_called_once()
+        self.assertEqual(cal.call_args[0][-1], "invite")
 
 
 # ---------------------------------------------------------------- schedules
@@ -529,6 +587,55 @@ class MailerTests(unittest.TestCase):
         smtp.starttls.assert_not_called()
         smtp.login.assert_not_called()
 
+    def test_send_with_calendar_adds_a_text_calendar_part(self):
+        cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid", "port": 25, "security": "none"}}
+        m = core.Mailer(cfg)
+        smtp = mock.MagicMock()
+        smtp.__enter__.return_value = smtp
+        with mock.patch("notifier.core.smtplib.SMTP", return_value=smtp):
+            m.send("to@b.cd", "subj", "plain body", calendar=("REQUEST", "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"))
+        msg = smtp.send_message.call_args[0][0]
+        self.assertEqual(msg.get_content_type(), "multipart/alternative")
+        parts = list(msg.iter_parts())
+        self.assertEqual([p.get_content_type() for p in parts], ["text/plain", "text/calendar"])
+        self.assertEqual(parts[1].get_param("method"), "REQUEST")
+        self.assertIn("BEGIN:VCALENDAR", parts[1].get_content())
+
+    def test_send_with_html_and_calendar_has_three_parts(self):
+        cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid", "port": 25, "security": "none"}}
+        m = core.Mailer(cfg)
+        smtp = mock.MagicMock()
+        smtp.__enter__.return_value = smtp
+        with mock.patch("notifier.core.smtplib.SMTP", return_value=smtp):
+            m.send("to@b.cd", "subj", "plain body", html="<p>h</p>", calendar=("CANCEL", "BEGIN:VCALENDAR\r\n"))
+        parts = list(smtp.send_message.call_args[0][0].iter_parts())
+        self.assertEqual([p.get_content_type() for p in parts], ["text/plain", "text/html", "text/calendar"])
+        self.assertEqual(parts[2].get_param("method"), "CANCEL")
+
+    def test_send_dry_run_mentions_the_calendar_method(self):
+        m = core.Mailer({"smtp": {"from": "a@b.cd"}}, dry_run=True)
+        with mock.patch("builtins.print") as p:
+            m.send("to@b.cd", "subj", "body", calendar=("REQUEST", "ics text"))
+        self.assertIn("[Kalendár: REQUEST]", p.call_args[0][0])
+
+    def test_send_dry_run_mentions_both_html_and_calendar(self):
+        m = core.Mailer({"smtp": {"from": "a@b.cd"}}, dry_run=True)
+        with mock.patch("builtins.print") as p:
+            m.send("to@b.cd", "subj", "body", html="<p>12345</p>", calendar=("CANCEL", "ics"))
+        out = p.call_args[0][0]
+        self.assertIn("[HTML časť: 12 znakov]", out)
+        self.assertIn("[Kalendár: CANCEL]", out)
+
+    def test_send_without_calendar_has_no_calendar_part(self):
+        cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid", "port": 25, "security": "none"}}
+        m = core.Mailer(cfg)
+        smtp = mock.MagicMock()
+        smtp.__enter__.return_value = smtp
+        with mock.patch("notifier.core.smtplib.SMTP", return_value=smtp):
+            m.send("to@b.cd", "subj", "body")
+        msg = smtp.send_message.call_args[0][0]
+        self.assertEqual(msg.get_content_type(), "text/plain")
+
     def test_send_security_none_skips_login_without_username(self):
         cfg = {"smtp": {"from": "a@b.cd", "host": "smtp.invalid", "port": 25, "security": "none"}}
         m = core.Mailer(cfg)
@@ -592,6 +699,14 @@ class ModuleBaseTests(unittest.TestCase):
 
     def test_upcoming_empty(self):
         self.assertEqual(self.m.upcoming({}, {}, dt.date.today(), 30), [])
+
+    def test_upcoming_detail_default_takes_upcoming_without_place_and_colours(self):
+        d = dt.date(2026, 12, 10)
+        with mock.patch.object(self.m, "upcoming", return_value=[(d, "Label", "PDF")]) as up:
+            rows = self.m.upcoming_detail({}, {}, dt.date(2026, 12, 1), 30, ["f"])
+        self.assertEqual(rows, [{"date": d, "place": "", "place_color": "", "what": "Label",
+                                 "color": "", "source": "PDF"}])
+        up.assert_called_once_with({}, {}, dt.date(2026, 12, 1), 30, ["f"])
 
     def test_calendar_events_empty(self):
         self.assertEqual(self.m.calendar_events({}, {}, dt.datetime.now(TZ)), [])

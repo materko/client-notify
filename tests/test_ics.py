@@ -118,6 +118,75 @@ class EventLinesTests(unittest.TestCase):
         lines = ics.event_lines(ev, "20261201T000000Z")
         self.assertEqual(lines.count("DESCRIPTION:a\\;b"), 1)  # the VALARM description, escaped
 
+    def test_extra_lines_are_inserted_before_transp(self):
+        ev = {"uid": "u4", "start": dt.datetime(2026, 12, 10, 18, 0, tzinfo=TZ), "summary": "Test"}
+        lines = ics.event_lines(ev, "20261201T000000Z", extra=["SEQUENCE:1", "FOO:bar"])
+        i = lines.index("TRANSP:TRANSPARENT")
+        self.assertEqual(lines[i - 2:i], ["SEQUENCE:1", "FOO:bar"])
+
+    def test_alarm_false_omits_the_valarm_block(self):
+        ev = {"uid": "u5", "start": dt.datetime(2026, 12, 10, 18, 0, tzinfo=TZ), "summary": "Test"}
+        lines = ics.event_lines(ev, "20261201T000000Z", alarm=False)
+        self.assertNotIn("BEGIN:VALARM", lines)
+        self.assertNotIn("END:VALARM", lines)
+        self.assertEqual(lines[-2:], ["TRANSP:TRANSPARENT", "END:VEVENT"])
+
+    def test_alarm_true_is_the_default(self):
+        ev = {"uid": "u6", "start": dt.datetime(2026, 12, 10, 18, 0, tzinfo=TZ), "summary": "Test"}
+        lines = ics.event_lines(ev, "20261201T000000Z", extra=["SEQUENCE:0"])
+        self.assertIn("BEGIN:VALARM", lines)
+
+
+# ------------------------------------------------------------------- invite
+
+def unfold(ics_text):
+    """Undo RFC 5545 line folding, so a test can look for one logical content line."""
+    return ics_text.replace("\r\n ", "")
+
+
+class InviteTests(unittest.TestCase):
+    def setUp(self):
+        self.ev = {"uid": "u1@x", "start": dt.datetime(2026, 12, 10, 18, 0, tzinfo=TZ), "summary": "Vývoz"}
+        self.now = dt.datetime(2026, 12, 1, tzinfo=TZ)
+
+    def test_request_has_method_sequence_organizer_attendee_and_status_confirmed(self):
+        text = ics.invite("REQUEST", self.ev, "org@x.cd", "att@x.cd", 2, self.now)
+        self.assertTrue(text.startswith("BEGIN:VCALENDAR\r\n"))
+        self.assertTrue(text.endswith("END:VCALENDAR\r\n"))
+        flat = unfold(text)
+        self.assertIn("METHOD:REQUEST", flat)
+        self.assertIn("SEQUENCE:2", flat)
+        self.assertIn("STATUS:CONFIRMED", flat)
+        self.assertIn("ORGANIZER:mailto:org@x.cd", flat)
+        self.assertIn("ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=FALSE:mailto:att@x.cd", flat)
+        self.assertIn("BEGIN:VALARM", flat)
+        self.assertIn("UID:u1@x", flat)
+
+    def test_organizer_name_adds_the_cn_parameter(self):
+        text = ics.invite("REQUEST", self.ev, "org@x.cd", "att@x.cd", 0, self.now, name="client-notify")
+        self.assertIn("ORGANIZER;CN=client-notify:mailto:org@x.cd", unfold(text))
+
+    def test_no_name_omits_the_cn_parameter(self):
+        text = ics.invite("REQUEST", self.ev, "org@x.cd", "att@x.cd", 0, self.now)
+        self.assertIn("ORGANIZER:mailto:org@x.cd", unfold(text))
+        self.assertNotIn("CN=", text)
+
+    def test_cancel_has_status_cancelled_and_no_valarm(self):
+        text = ics.invite("CANCEL", self.ev, "org@x.cd", "att@x.cd", 3, self.now)
+        flat = unfold(text)
+        self.assertIn("METHOD:CANCEL", flat)
+        self.assertIn("STATUS:CANCELLED", flat)
+        self.assertIn("SEQUENCE:3", flat)
+        self.assertNotIn("BEGIN:VALARM", text)
+
+    def test_uses_crlf_line_ends_only(self):
+        text = ics.invite("REQUEST", self.ev, "org@x.cd", "att@x.cd", 0, self.now)
+        self.assertNotIn("\n", text.replace("\r\n", ""))
+
+    def test_sequence_is_coerced_to_int(self):
+        text = ics.invite("REQUEST", self.ev, "org@x.cd", "att@x.cd", "4", self.now)
+        self.assertIn("SEQUENCE:4", unfold(text))
+
 
 # ------------------------------------------------------------------ calendar
 

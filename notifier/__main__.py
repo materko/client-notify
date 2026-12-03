@@ -3,6 +3,7 @@
 - Cron or a systemd timer starts the run once per hour.
 - The run calls every enabled module and sends one heartbeat to Uptime Kuma.
 - state.json keeps the state of each module under modules.<key>.
+- After the modules the run syncs the calendar invitations (channel "invite", state.json invites).
 """
 
 import argparse
@@ -12,7 +13,7 @@ import sys
 import time
 from zoneinfo import ZoneInfo
 
-from . import core
+from . import core, invites
 from .core import log
 from .modules import MODULES
 
@@ -51,6 +52,15 @@ def run(cfg, args):
                 mok, mnotes = False, [f"error: {e}"]
             ok = ok and mok
             notes.append(f"{key}: " + ", ".join(mnotes))
+
+        if not args.module:  # a run of one module leaves the invitations as they are
+            try:
+                iok, inotes = invites.sync(cfg, state, mailer, now)
+            except Exception as e:
+                log.exception("invites failed")
+                iok, inotes = False, [f"error: {e}"]
+            ok = ok and iok
+            notes.append("invites: " + ", ".join(inotes))
 
         state["last_run"] = now.isoformat(timespec="seconds")
         if not args.dry_run:

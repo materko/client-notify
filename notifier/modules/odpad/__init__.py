@@ -28,7 +28,7 @@ import urllib.parse
 
 from ... import core
 from ...core import fmt_date, when_words
-from ...ui import checkbox, esc, number_field, options, parse_reminders, reminder_rows
+from ...ui import checkbox, esc, number_field, options, parse_reminders, reminder_rows, tabs
 
 log = logging.getLogger("notifier.odpad")
 
@@ -997,15 +997,15 @@ CALENDAR_PAST_DAYS = 30
 CALENDAR_DAYS = 400
 
 
-def feature_calendar_events(settings, sub, now):
-    """Return the calendar events of one municipality subscription with the calendar channel.
+def feature_calendar_events(settings, sub, now, channel="calendar"):
+    """Return the calendar events of one municipality subscription with the channel (calendar or invite).
 
     - One event of 1 minute for each reminder row and collection date, at the time of the reminder.
     - The types with the same date and the same reminder time share one event.
     - uid = municipality, collection date, days before and the order of the time on that day.
       A new reminder time keeps the uid, so the calendar application moves the event.
     """
-    if "calendar" not in core.channels_of(sub) or not sub.get("types") or feature_sub_errors(sub, settings, "x"):
+    if channel not in core.channels_of(sub) or not sub.get("types") or feature_sub_errors(sub, settings, "x"):
         return []
     cal = load_calendar(settings)
     schedule = load_schedule(settings)
@@ -1044,6 +1044,50 @@ def feature_calendar_events(settings, sub, now):
     return events
 
 
+PLACE_COLORS = ["#0f766e", "#7c3aed", "#c2410c", "#be185d", "#1d4ed8", "#4d7c0f", "#a16207"]
+
+
+def place_of(settings, cal, sub):
+    """Return (place text, colour) of a subscription: the municipality and its area when it has more areas."""
+    obec = obec_of(settings)
+    areas = list(cal["zko"]["areas"])
+    area = (sub.get("zko") or {}).get("area")
+    text = obec.title
+    if len(areas) > 1 and area in cal["zko"]["areas"]:
+        name = cal["zko"]["areas"][area]["name"]
+        text = name if name.startswith(obec.title) else f"{obec.title} · {name}"
+    idx = list(OBCE).index(obec.key) * 3 + (areas.index(area) if area in areas else 0)
+    return text, PLACE_COLORS[idx % len(PLACE_COLORS)]
+
+
+def short_label(cal, sub, wtype, detail=""):
+    """Return the short name of a type, with the frequency for zko and the detail of the date."""
+    label = cal.get("short_names", {}).get(wtype) or cal["types"][wtype]
+    if wtype == "zko":
+        freq = (sub.get("zko") or {}).get("frequency")
+        if freq in cal["zko"]["frequencies"]:
+            label += f" · {cal['zko']['frequencies'][freq]}"
+    return f"{label}: {detail}" if detail else label
+
+
+def feature_upcoming_detail(settings, sub, today, days):
+    """Return the next dates of one municipality subscription as dicts for the colour table of the web UI."""
+    if not sub.get("types") or feature_sub_errors(sub, settings, "x"):
+        return []
+    cal = load_calendar(settings)
+    schedule = load_schedule(settings)
+    place, place_color = place_of(settings, cal, sub)
+    rows = []
+    for wtype in sub["types"]:
+        for year in (today.year, today.year + 1):
+            for d, detail in schedule.items(sub, wtype, year):
+                if today <= d <= today + dt.timedelta(days=days):
+                    rows.append({"date": d, "place": place, "place_color": place_color,
+                                 "what": short_label(cal, sub, wtype, detail),
+                                 "color": TYPE_COLORS.get(wtype, "#6b7280"), "source": schedule.source(year)})
+    return rows
+
+
 def feature_form_html(cal, sub, prefix):
     """Return the inputs of the subscription of one municipality. Every input name starts with prefix."""
     sub = sub or {"types": [], "reminders": [{"days_before": 1, "at": "18:00"}]}
@@ -1076,7 +1120,8 @@ def feature_form_html(cal, sub, prefix):
 <label>Vývoz začína v deň vývozu o<br><input type="time" name="{prefix}collection_at" required value="{esc(sub.get("collection_at") or DEFAULT_COLLECTION_AT)}"></label>
 <p class="muted">Pripomienka, ktorá sa neodošle do tohto času (napríklad pre chybu servera), sa už nepošle.</p>
 <h3>Ako upozorniť</h3>{channels}
-<p class="muted">Kalendár: udalosť v čase každej pripomienky s upozornením. Odkaz na kalendár je nižšie na stránke.</p>
+<p class="muted">Pozvánka a kalendár: udalosť v čase každej pripomienky. Pozvánka príde e-mailom a kalendár ju pridá sám.
+Kalendár (odkaz) je odkaz na odber, nájdete ho nižšie na stránke.</p>
 <h3>Kedy poslať pripomienku</h3>{reminder_rows(prefix, sub.get("reminders"))}{by_type}"""
 
 
@@ -1227,7 +1272,18 @@ class Module(core.Module):
             rows += feature_upcoming(fs, fsub, today, days)
         return sorted(rows)
 
-    def calendar_events(self, cfg, sub, now, features=None):
+    def upcoming_detail(self, cfg, sub, today, days, features=None):
+        settings = cfg["modules"][self.key]
+        rows = []
+        for k, fsub in (sub or {}).items():
+            if k not in OBCE or (features is not None and k not in features) or not isinstance(fsub, dict):
+                continue
+            fs = settings["features"][k]
+            if fs.get("enabled", True) is not False:
+                rows += feature_upcoming_detail(fs, fsub, today, days)
+        return sorted(rows, key=lambda x: (x["date"], x["place"], x["what"]))
+
+    def calendar_events(self, cfg, sub, now, features=None, channel="calendar"):
         settings = cfg["modules"][self.key]
         events = []
         for k, fsub in (sub or {}).items():
@@ -1235,7 +1291,7 @@ class Module(core.Module):
                 continue
             fs = settings["features"][k]
             if fs.get("enabled", True) is not False:
-                events += feature_calendar_events(fs, fsub, now)
+                events += feature_calendar_events(fs, fsub, now, channel)
         return events
 
     # web UI
@@ -1253,10 +1309,13 @@ class Module(core.Module):
         keys = self._keys(features)
         if not keys:
             return '<p class="muted">Nemáte povolenú žiadnu obec. Požiadajte admina.</p>'
-        return "".join(
-            f'<fieldset><legend>Obec {esc(OBCE[k].title)}</legend>'
-            f'{feature_form_html(load_calendar(settings["features"][k]), (sub or {}).get(k), f"{prefix}{k}_")}'
-            f'</fieldset>' for k in keys)
+        items = []
+        for k in keys:
+            fsub = (sub or {}).get(k)
+            body = feature_form_html(load_calendar(settings["features"][k]), fsub, f"{prefix}{k}_")
+            items.append((k, OBCE[k].title, body, "ok" if isinstance(fsub, dict) and fsub.get("types") else "off"))
+        active = next((k for k, *_, badge in items if badge == "ok"), None)
+        return tabs(f"{self.key}_obec", items, active)
 
     def form_parse(self, form, old_sub, cfg, prefix, features=None):
         settings = cfg["modules"][self.key]
@@ -1271,10 +1330,10 @@ class Module(core.Module):
 
     def settings_html(self, settings, form, prefix):
         feats = settings.get("features") or {}
-        return "".join(
-            f'<fieldset><legend>Obec {esc(o.title)}</legend>'
-            f'{feature_settings_html(feats.get(k) or o.default_settings(), form, f"{prefix}{k}_")}</fieldset>'
-            for k, o in OBCE.items())
+        items = [(k, o.title, feature_settings_html(feats.get(k) or o.default_settings(), form, f"{prefix}{k}_"),
+                  "ok" if (feats.get(k) or {}).get("enabled", True) is not False else "off")
+                 for k, o in OBCE.items()]
+        return tabs(f"{self.key}_settings", items, form.get(f"tab_{self.key}_settings"))
 
     def settings_parse(self, form, settings, prefix, errors):
         settings.pop("collection_at", None)  # the collection time lives in each subscription

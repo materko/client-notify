@@ -5,12 +5,14 @@
 """
 
 import contextlib
+import datetime as dt
 import io
 import json
 import os
 import tempfile
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 from notifier import core
 from notifier import __main__ as cli
@@ -45,7 +47,8 @@ class RunTests(unittest.TestCase):
         self.addCleanup(self.http_patch.stop)
         self.sent = []
         self.mail_patch = mock.patch.object(
-            core.Mailer, "send", side_effect=lambda to, s, b: self.sent.append((to, s, b)))
+            core.Mailer, "send",
+            side_effect=lambda to, s, b, html=None, calendar=None: self.sent.append((to, s, b)))
         self.mail_patch.start()
         self.addCleanup(self.mail_patch.stop)
 
@@ -125,6 +128,33 @@ class RunTests(unittest.TestCase):
         args = kuma_push.call_args[0]
         self.assertTrue(args[1])  # ok flag
         self.assertTrue(args[2].startswith("OK:"))
+
+    def test_run_calls_invites_sync_after_the_modules(self):
+        cfg = self._cfg()
+        with mock.patch("notifier.__main__.invites.sync",
+                        return_value=(True, ["0 new, 0 changed, 0 cancelled"])) as sync:
+            with mock.patch("notifier.core.kuma_push") as kuma_push:
+                rc = cli.run(cfg, Args(now="2026-12-09T10:00"))
+        self.assertEqual(rc, 0)
+        sync.assert_called_once()
+        args = sync.call_args[0]
+        self.assertIs(args[0], cfg)
+        self.assertEqual(args[3], dt.datetime(2026, 12, 9, 10, 0, tzinfo=ZoneInfo(cfg["timezone"])))
+        self.assertIn("invites: 0 new, 0 changed, 0 cancelled", kuma_push.call_args[0][2])
+
+    def test_run_with_a_module_filter_skips_invites_sync(self):
+        cfg = self._cfg()
+        with mock.patch("notifier.__main__.invites.sync") as sync:
+            cli.run(cfg, Args(now="2026-12-09T10:00", module=["odpad"]))
+        sync.assert_not_called()
+
+    def test_run_invites_exception_is_caught_and_marks_not_ok(self):
+        cfg = self._cfg()
+        with mock.patch("notifier.__main__.invites.sync", side_effect=RuntimeError("boom")):
+            with mock.patch("notifier.core.kuma_push") as kuma_push:
+                rc = cli.run(cfg, Args(now="2026-12-09T10:00"))
+        self.assertEqual(rc, 1)
+        self.assertIn("invites: error: boom", kuma_push.call_args[0][2])
 
     def test_run_pushes_kuma_with_down_status_on_failure(self):
         cfg = self._cfg()

@@ -16,6 +16,7 @@ import hmac
 import ipaddress
 import logging
 import os
+import re
 import secrets
 import socketserver
 import sys
@@ -27,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 from . import core, ics
 from .modules import MODULES
-from .ui import checkbox, esc, hidden, number_field, options
+from .ui import checkbox, esc, hidden, number_field, options, tabs
 
 CONFIG = os.environ.get("NOTIFIER_CONFIG", "/data/config.json")
 ADMIN_GROUP = os.environ.get("NOTIFIER_ADMIN_GROUP", "admins")
@@ -183,21 +184,8 @@ def calendar_url(cfg, ident, r):
 
 
 def calendar_events(cfg, r, now):
-    """Return the ICS events of every allowed subscription of one recipient."""
-    if r.get("enabled", True) is False:
-        return []
-    uid_base = hashlib.sha256(core.recipient_key(r).encode()).hexdigest()[:12]
-    events = []
-    for key, sub in (r.get("subscriptions") or {}).items():
-        if key not in MODULES or cfg["modules"][key].get("enabled", True) is False:
-            continue
-        m = MODULES[key]
-        feats = form_features(cfg, r, key, m, admin=False)  # the feed shows only allowed features
-        if feats is not None and not feats:
-            continue
-        for ev in m.calendar_events(cfg, sub, now, feats):
-            events.append(dict(ev, uid=f"{ev['uid']}-{uid_base}@{core.APP_NAME}"))
-    return events
+    """Return the ICS events of every allowed subscription of one recipient with the calendar channel."""
+    return core.recipient_calendar_events(cfg, r, now, "calendar")
 
 
 def calendar_feed(raw, token):
@@ -224,10 +212,16 @@ def calendar_html(ident, raw, r, admin_view):
 <p class="muted">Google kalendár: Ďalšie kalendáre → + → Z webovej adresy → vložte odkaz.
 Kalendár sa obnovuje sám podľa aplikácie: Google raz za 8 až 24 hodín, Outlook približne každé 3 hodiny,
 Apple podľa nastavenia účtu. Odkaz nikomu neposielajte, kto ho má, vidí vaše termíny.</p>
-<form method="post" action="/calendar/new" onsubmit="return confirm('Starý odkaz prestane fungovať. Pokračovať?')">
-{hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}{hidden("admin_view", "1" if admin_view else "")}
-<button type="submit" class="secondary">Vytvoriť nový odkaz</button></form>
+<button type="submit" class="secondary" form="calnew">Vytvoriť nový odkaz</button>
 </fieldset>"""
+
+
+def calendar_form(ident, r, admin_view):
+    """Return the form for a new calendar link. It stays outside the main form, its button is in the Kalendár tab."""
+    return (f'<form id="calnew" method="post" action="/calendar/new" '
+            f'onsubmit="return confirm(\'Starý odkaz prestane fungovať. Pokračovať?\')">'
+            f'{hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}'
+            f'{hidden("admin_view", "1" if admin_view else "")}</form>')
 
 
 # -------------------------------------------------------------- identity ---
@@ -291,7 +285,7 @@ label{display:flex;flex-direction:column;gap:.3rem;margin:.6rem 0;font-weight:50
 label br{display:none}
 label:has(>input[type=checkbox]){flex-direction:row;align-items:center;gap:.6rem;font-weight:400;min-height:44px;margin:.1rem 0;cursor:pointer}
 input[type=checkbox]{width:1.25rem;height:1.25rem;accent-color:var(--brand);flex:none;margin:0}
-input:not([type=checkbox]):not([type=hidden]),select{width:100%;min-height:44px;padding:.55rem .75rem;font:inherit;color:var(--text);
+input:not([type=checkbox]):not([type=radio]):not([type=hidden]),select{width:100%;min-height:44px;padding:.55rem .75rem;font:inherit;color:var(--text);
 background:var(--input);border:1px solid var(--line);border-radius:10px}
 input:focus-visible,select:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid color-mix(in srgb,var(--brand) 45%,transparent);outline-offset:2px}
 input[readonly]{background:var(--bg);font-family:ui-monospace,Consolas,monospace;font-size:.85rem}
@@ -319,7 +313,35 @@ button.danger:hover{background:var(--danger-soft)}
 .err ul{margin:.3rem 0 0;padding-left:1.2rem}
 .muted{color:var(--muted);font-size:.9rem}
 .inline{display:inline}
+.tabs{margin:0 0 1rem}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:1rem;margin:0 0 1.2rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);padding:.9rem 1.1rem}
+.card h3{margin:0 0 .4rem}
+.card p{margin:0;line-height:1.7}
+.pill{display:inline-flex;align-items:center;padding:.1rem .6rem;border-radius:999px;font-size:.85rem;font-weight:600;white-space:nowrap;
+color:var(--c);background:color-mix(in srgb,var(--c) 13%,transparent);border:1px solid color-mix(in srgb,var(--c) 40%,transparent)}
+@media (prefers-color-scheme:dark){.pill{color:color-mix(in srgb,var(--c) 55%,#fff)}}
+.dot{display:inline-block;width:.8rem;height:.8rem;border-radius:50%;background:var(--c);margin-right:.45rem;vertical-align:-.05rem;
+box-shadow:0 0 0 2px var(--card),0 0 0 3px var(--line)}
+td .what{display:block}
+td small{display:block;font-size:.78rem}
+.dirty .actions::before{content:"Máte neuložené zmeny";flex:1 1 100%;color:var(--danger);font-weight:600;font-size:.9rem}
+.tab-r{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
+.tab-bar{display:flex;gap:.2rem;overflow-x:auto;scrollbar-width:none;border-bottom:1px solid var(--line);margin:0 0 1rem}
+label.tab-l{flex:none;flex-direction:row;align-items:center;gap:.4rem;margin:0;max-width:none;min-height:44px;padding:.6rem 1rem;
+border-bottom:3px solid transparent;color:var(--muted);font-weight:600;cursor:pointer;white-space:nowrap}
+label.tab-l:hover{color:var(--text)}
+.tab-p{display:none}
+.tab-b{display:inline-grid;place-items:center;min-width:1.35rem;height:1.35rem;padding:0 .3rem;border-radius:999px;font-size:.75rem;background:var(--bg);color:var(--muted)}
+.tab-b-ok{background:var(--brand-soft);color:var(--brand)}
+.tab-b-err{background:var(--danger-soft);color:var(--danger)}
+.tab-p .tab-bar{border:0;gap:.4rem}
+.tab-p label.tab-l{min-height:38px;padding:.35rem .9rem;border:1px solid var(--line);border-radius:999px}
+@media (min-width:641px){td.nw{white-space:nowrap}}
 @media (max-width:640px){
+.tab-bar,.nav{-webkit-mask-image:linear-gradient(90deg,#000 80%,transparent);mask-image:linear-gradient(90deg,#000 80%,transparent)}
+.cards{grid-template-columns:1fr 1fr;gap:.6rem}.card{padding:.7rem .8rem}.card:first-child{grid-column:1/-1}
+.card p{font-size:.92rem}.card .pill{white-space:normal}
 .who{order:2;margin-left:auto}.nav{order:3;width:100%}
 .actions{position:sticky;bottom:0;margin:1rem -.8rem 0;padding:.7rem .8rem calc(.7rem + env(safe-area-inset-bottom));
 background:var(--card);border-top:1px solid var(--line);box-shadow:0 -4px 16px rgba(0,0,0,.08)}
@@ -345,12 +367,28 @@ def nav_links(ident, title):
     return "".join(f'<a href="{href}"{mark if on else ""}>{esc(text)}</a>' for href, text, on in links)
 
 
+# Warn before leaving a page with unsaved changes in a form with data-guard.
+# - The script compares the form with its state at load time, so undoing a change clears the warning.
+# - The tab radios (tab_*) do not count as changes. A page with errors starts as changed (the input is not saved).
+GUARD_JS = """(()=>{const fs=[...document.querySelectorAll('form[data-guard]')];if(!fs.length)return;
+const snap=f=>JSON.stringify([...new FormData(f)].filter(([k])=>!k.startsWith('tab_')));
+const start=new Map(fs.map(f=>[f,document.querySelector('.err')?null:snap(f)]));let leaving=false;
+const dirty=()=>fs.some(f=>start.get(f)!==snap(f));
+const mark=()=>document.body.classList.toggle('dirty',dirty());
+fs.forEach(f=>{f.addEventListener('input',mark);f.addEventListener('change',mark);
+f.addEventListener('submit',()=>{leaving=true})});
+addEventListener('beforeunload',e=>{if(!leaving&&dirty()){e.preventDefault();e.returnValue=''}});
+document.addEventListener('invalid',e=>{for(let p=e.target.closest('.tab-p');p;p=p.parentElement.closest('.tab-p')){
+const r=p.closest('.tabs').querySelector(':scope>.tab-r[value="'+p.dataset.tab+'"]');if(r)r.checked=true}},true);mark()})();"""
+
+
 def page(ident, title, body, msg="", errors=()):
     notes = f'<p class="msg" role="status">{esc(msg)}</p>' if msg else ""
     if errors:
         notes += '<div class="err" role="alert"><b>Chyby:</b><ul>' + "".join(
             f"<li>{esc(e)}</li>" for e in errors) + "</ul></div>"
     admin = " <b>admin</b>" if ident.admin else ""
+    script = f"<script>{GUARD_JS}</script>" if "data-guard" in body else ""
     return f"""<!doctype html><html lang="sk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#166534">
@@ -358,10 +396,10 @@ def page(ident, title, body, msg="", errors=()):
 <header class="top"><div class="top-in"><a class="brand" href="/"><i aria-hidden="true">✓</i>{APP_TITLE}</a>
 <nav class="nav" aria-label="Hlavná navigácia">{nav_links(ident, title)}</nav>
 <span class="who">{esc(ident.user)}{admin}</span></div></header>
-<main><h1>{esc(title)}</h1>{notes}{body}</main></body></html>"""
+<main><h1>{esc(title)}</h1>{notes}{body}</main>{script}</body></html>"""
 
 
-def recipient_form(ident, raw, r, admin_view):
+def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
     cfg = resolved(raw)
     extra = ""
     if admin_view:
@@ -375,21 +413,95 @@ def recipient_form(ident, raw, r, admin_view):
         for k, m, feats in shown)
     if not shown:
         modules = '<p class="muted">Admin vám zatiaľ nepovolil žiadne upozornenia.</p>'
-    if admin_view:
-        modules = allowed_html(cfg, r) + modules
-    return f"""
-<form method="post" action="/save">
-{hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}{hidden("admin_view", "1" if admin_view else "")}
-<fieldset><legend>Kontakt</legend>
+    contact = f"""<fieldset><legend>Kontakt</legend>
 <label>E-mail<br><input type="email" name="email" required value="{esc(r.get("email", ""))}"></label>
 <label>Meno (oslovenie v e-maile)<br><input type="text" name="name" value="{esc(r.get("name", ""))}"></label>
 {extra}
 {checkbox("enabled", "Posielať upozornenia", r.get("enabled", True))}
-</fieldset>
-{modules}
+</fieldset>"""
+    subscribed = any(MODULES[k].summary(s) for k, s in (r.get("subscriptions") or {}).items() if k in MODULES)
+    items = [("terminy", "Termíny", upcoming(raw, r) or '<p class="muted">Zatiaľ nemáte žiadny odber.</p>', ""),
+             ("odbery", "Odbery", modules, "ok" if subscribed else "off"),
+             ("kontakt", "Kontakt", contact, "")]
+    if admin_view and allowed_html(cfg, r):
+        items.append(("povolenia", "Povolenia", allowed_html(cfg, r), ""))
+    cal = calendar_html(ident, raw, r, admin_view)
+    if cal:
+        items.append(("kalendar", "Kalendár", cal, ""))
+    if errors:
+        bad = error_tab(errors)
+        items = [(k, t, b, "err" if k == bad else badge) for k, t, b, badge in items]
+        active = bad
+    active = active or ("terminy" if subscribed else "odbery")
+    return f"""{summary_html(cfg, r)}
+<form method="post" action="/save" data-guard>
+{hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}{hidden("admin_view", "1" if admin_view else "")}
+{tabs("page", items, active)}
 <div class="actions"><button type="submit">Uložiť</button>
-<button type="submit" class="secondary" formaction="/test-mail">Poslať testovací e-mail</button></div>
-</form>"""
+<button type="submit" class="secondary" formaction="/test-mail">Testovací e-mail</button></div>
+</form>{calendar_form(ident, r, admin_view) if cal else ""}"""
+
+
+def error_tab(errors):
+    """Return the tab of the recipient form that shows the first problem of the errors."""
+    text = " ".join(errors)
+    if "nie je povolený" in text:
+        return "povolenia"
+    if re.search(r"Formulár \(", text):
+        return "odbery"
+    return "kontakt"
+
+
+def channels_used(r):
+    """Return the labels of the channels in all subscriptions of the recipient."""
+    used = set()
+    for sub in (r.get("subscriptions") or {}).values():
+        subs = sub.values() if isinstance(sub, dict) and "types" not in sub else [sub]
+        for x in subs:
+            if isinstance(x, dict) and x.get("types"):
+                used |= set(core.channels_of(x))
+    return [label for c, label in core.CHANNELS.items() if c in used]
+
+
+def pill(text, color):
+    return f'<span class="pill" style="--c:{esc(color or "#637069")}">{esc(text)}</span>'
+
+
+def dot(color):
+    return f'<span class="dot" style="--c:{esc(color)}" aria-hidden="true"></span>' if color else ""
+
+
+def summary_html(cfg, r):
+    """Return the summary cards: next date, subscriptions and channels."""
+    if not r.get("subscriptions") or core.recipient_errors(r, cfg):
+        return ""
+    items = upcoming_items(cfg, r, 30)
+    if items:
+        i = items[0]
+        nxt = (f'<b>{esc(core.when_words(i["date"], dt.date.today()).capitalize())}</b>, {esc(core.fmt_date(i["date"]))}'
+               f'<br>{pill(i["place"], i["place_color"]) + "<br>" if i["place"] else ""}'
+               f'<span class="what">{dot(i["color"])}{esc(i["what"])}</span>')
+    else:
+        nxt = '<span class="muted">Žiadny termín v najbližších 30 dňoch.</span>'
+    places = sorted({(i["place"], i["place_color"]) for i in upcoming_items(cfg, r, 400) if i["place"]})
+    subs = " ".join(pill(p, c) for p, c in places) or esc("; ".join(
+        MODULES[k].summary(s) for k, s in r["subscriptions"].items() if k in MODULES))
+    chans = ", ".join(channels_used(r)) or "–"
+    return (f'<div class="cards"><div class="card"><h3>Najbližší termín</h3><p>{nxt}</p></div>'
+            f'<div class="card"><h3>Odbery</h3><p>{subs}</p></div>'
+            f'<div class="card"><h3>Spôsob upozornenia</h3><p>{esc(chans)}</p></div></div>')
+
+
+def upcoming_items(cfg, r, days):
+    """Return the next events of every allowed subscription as dicts with the module title."""
+    today = dt.date.today()
+    rows = []
+    for key, sub in (r.get("subscriptions") or {}).items():
+        if key in MODULES:
+            m = MODULES[key]
+            feats = form_features(cfg, r, key, m, admin=False)  # the run sends only allowed features
+            rows += [dict(x, module=m.title) for x in m.upcoming_detail(cfg, sub, today, days, feats)]
+    return sorted(rows, key=lambda x: (x["date"], x["place"], x["what"]))
 
 
 def upcoming_rows(cfg, r, days):
@@ -409,14 +521,17 @@ def upcoming(raw, r, days=30):
     cfg = resolved(raw)
     if not r.get("subscriptions") or core.recipient_errors(r, cfg):
         return ""
-    rows = upcoming_rows(cfg, r, days)
+    rows = upcoming_items(cfg, r, days)
     if not rows:
         return f'<h2>Najbližšie termíny</h2><p class="muted">Žiadne termíny v najbližších {days} dňoch.</p>'
-    body = "".join(f'<tr><td data-label="Dátum">{esc(core.fmt_date(d))}</td><td data-label="Modul">{esc(title)}</td>'
-                   f'<td data-label="Termín">{esc(label)}</td><td data-label="Zdroj" class="muted">{esc(src)}</td></tr>'
-                   for d, title, label, src in rows)
+    body = "".join(f'<tr><td data-label="Dátum" class="nw">{esc(core.fmt_date(i["date"]))}</td>'
+                   f'<td data-label="Kde" class="nw">{pill(i["place"] or i["module"], i["place_color"])}</td>'
+                   f'<td data-label="Termín"><span class="what">{dot(i["color"])}{esc(i["what"])}</span>'
+                   f'<small class="muted">{esc(i["module"])}</small></td>'
+                   f'<td data-label="Zdroj" class="nw muted">{esc(i["source"])}</td></tr>'
+                   for i in rows)
     return (f'<h2>Najbližšie termíny ({days} dní)</h2><div class="table-wrap"><table class="list">'
-            f'<tr class="head"><th>Dátum</th><th>Modul</th><th>Termín</th><th>Zdroj</th></tr>{body}</table></div>')
+            f'<tr class="head"><th>Dátum</th><th>Kde</th><th>Termín</th><th>Zdroj</th></tr>{body}</table></div>')
 
 
 # ----------------------------------------------------------------- forms ---
@@ -467,6 +582,13 @@ class Response(Exception):
         self.status, self.body, self.headers, self.ctype = status, body, headers or [], ctype
 
 
+def with_tab(location, tab):
+    """Return the location with the tab to open (only letters, digits and _)."""
+    if not tab or not re.fullmatch(r"\w+", tab):
+        return location
+    return location + ("&" if "?" in location else "?") + "tab=" + tab
+
+
 def redirect(location, msg=""):
     if msg:
         location += ("&" if "?" in location else "?") + "msg=" + urllib.parse.quote(msg)
@@ -484,8 +606,7 @@ def view_own(ident, raw, query):
     if r is None:
         r = {"email": ident.email, "name": ident.name, "enabled": True, "subscriptions": {}}
         note = '<p class="muted">Zatiaľ nemáte odber. Vyplňte formulár a uložte ho.</p>'
-    body = (note + recipient_form(ident, raw, r, admin_view=False) + calendar_html(ident, raw, r, False)
-            + upcoming(raw, r))
+    body = note + recipient_form(ident, raw, r, admin_view=False, active=query.get("tab"))
     return page(ident, "Moje nastavenia", body, query.get("msg", ""))
 
 
@@ -514,9 +635,9 @@ def save_recipient(ident, form, test_only=False):
                 errors.append(f"Login {r['username']} už má iný príjemca ({other.get('email')}).")
         if errors:
             title = "Upraviť používateľa" if admin_view else "Moje nastavenia"
-            body = recipient_form(ident, raw, r, admin_view)
+            body = recipient_form(ident, raw, r, admin_view, errors=errors)
             raise Response("400 Bad Request", page(ident, title, body, errors=errors))
-        back = f"/admin/user?id={r['id']}" if admin_view else "/"
+        back = with_tab(f"/admin/user?id={r['id']}" if admin_view else "/", form.get("tab_page"))
         if test_only:
             send_test_mail(raw, r)
             redirect(back, f"Testovací e-mail odišiel na {r['email']}. Nastavenia sa neuložili.")
@@ -542,7 +663,7 @@ def new_calendar_link(ident, form):
         r["calendar_token"] = new_calendar_token()
         write_raw(raw)
     log.info("calendar link replaced by=%s id=%s", ident.user, r["id"])
-    back = f"/admin/user?id={r['id']}" if admin_view else "/"
+    back = with_tab(f"/admin/user?id={r['id']}" if admin_view else "/", "kalendar")
     redirect(back, "Nový odkaz na kalendár je vytvorený. Starý odkaz už nefunguje.")
 
 
@@ -625,8 +746,7 @@ def view_user(ident, raw, query):
                       for x in raw["recipients"]], r["id"])
     body = (f'<form method="get" action="/admin/user"><label>Prepnúť na používateľa<br>'
             f'<select name="id" onchange="this.form.submit()">{switch}</select></label></form>'
-            + recipient_form(ident, raw, r, admin_view=True) + calendar_html(ident, raw, r, True)
-            + upcoming(raw, r))
+            + recipient_form(ident, raw, r, admin_view=True, active=query.get("tab")))
     return page(ident, f"Upraviť používateľa {r.get('email')}", body, query.get("msg", ""))
 
 
@@ -657,14 +777,11 @@ def view_settings(ident, raw, query, errors=(), form=None):
         f'{m.settings_html(cfg["modules"][k], f, prefix(k))}</fieldset>'
         for k, m in MODULES.items())
     sec = [("starttls", "STARTTLS (port 587)"), ("ssl", "SSL/TLS (port 465)"), ("none", "bez šifrovania")]
-    body = f"""
-<h2>Stav</h2><div class="table-wrap"><table class="kv">{status_html}</table></div>
-<form method="post" action="/admin/settings">{hidden("csrf", csrf_token(ident.user))}
-<fieldset><legend>Admin</legend>
+    general = f"""<fieldset><legend>Admin</legend>
 <label>E-mail admina (chyby, zmeny v zdrojoch)<br><input type="email" name="admin_email" required value="{val("admin_email", raw.get("admin_email", ""))}"></label>
 <label>Adresa Web UI (odkaz na nastavenia odberu v e-mailoch, prázdne = bez odkazu)<br><input type="url" name="web_url" value="{val("web_url", raw.get("web_url", ""))}" placeholder="https://client-notify.example.com/"></label>
-</fieldset>
-<fieldset><legend>SMTP</legend>
+</fieldset>"""
+    smtp_html = f"""<fieldset><legend>SMTP</legend>
 <label>Server<br><input type="text" name="smtp_host" value="{val("smtp_host", smtp.get("host", ""))}"></label>
 <label>Port<br><input type="number" name="smtp_port" value="{val("smtp_port", smtp.get("port", 587))}"></label>
 <label>Šifrovanie<br><select name="smtp_security">{options(sec, f.get("smtp_security", smtp.get("security", "starttls")))}</select></label>
@@ -672,12 +789,17 @@ def view_settings(ident, raw, query, errors=(), form=None):
 <label>Heslo {"(uložené, prázdne pole = nemeniť)" if has_pw else "(nie je uložené)"}<br><input type="password" name="smtp_password" autocomplete="new-password"></label>
 {checkbox("smtp_password_clear", "Zmazať uložené heslo", False)}
 <label>Odosielateľ (From)<br><input type="text" name="smtp_from" value="{val("smtp_from", smtp.get("from", ""))}" placeholder="Upozornenia &lt;upozornenia@example.com&gt;"></label>
-</fieldset>
-{modules}
-<fieldset><legend>Uptime Kuma</legend>
+</fieldset>"""
+    kuma_html = f"""<fieldset><legend>Uptime Kuma</legend>
 <label>Push URL {"(uložená, prázdne pole = nemeniť)" if has_kuma else "(nie je uložená)"}<br><input type="password" name="kuma_push_url" autocomplete="off"></label>
 {checkbox("kuma_clear", "Zmazať push URL", False)}
-</fieldset>
+</fieldset>"""
+    items = [("stav", "Stav", f'<div class="table-wrap"><table class="kv">{status_html}</table></div>', ""),
+             ("vseobecne", "Všeobecné", general, ""), ("smtp", "SMTP", smtp_html, "ok" if smtp.get("host") else "off"),
+             ("moduly", "Moduly", modules, ""), ("monitoring", "Monitoring", kuma_html, "ok" if has_kuma else "off")]
+    active = f.get("tab_settings") or query.get("tab")
+    body = f"""<form method="post" action="/admin/settings" data-guard>{hidden("csrf", csrf_token(ident.user))}
+{tabs("settings", items, active)}
 <div class="actions"><button type="submit">Uložiť</button>
 <button type="submit" class="secondary" formaction="/admin/test-mail" formnovalidate>Poslať testovací e-mail adminovi</button></div>
 </form>"""
@@ -729,7 +851,7 @@ def save_settings(ident, form):
             raw.setdefault("kuma", {})["push_url"] = ""
         write_raw(raw)
     log.info("settings saved by=%s", ident.user)
-    redirect("/admin/settings", "Nastavenia sú uložené.")
+    redirect(with_tab("/admin/settings", form.get("tab_settings")), "Nastavenia sú uložené.")
 
 
 def admin_test_mail(ident, form):
@@ -743,7 +865,7 @@ def admin_test_mail(ident, form):
     except Exception as e:
         log.error("admin test mail failed: %s", e)
         raise Response("502 Bad Gateway", f"E-mail sa nepodarilo odoslať: {e}")
-    redirect("/admin/settings", f"Testovací e-mail odišiel na {raw['admin_email']}.")
+    redirect(with_tab("/admin/settings", form.get("tab_settings")), f"Testovací e-mail odišiel na {raw['admin_email']}.")
 
 
 GET_ROUTES = {"/": view_own, "/admin/users": view_users, "/admin/user": view_user,
