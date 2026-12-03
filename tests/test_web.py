@@ -251,6 +251,43 @@ class PageAndFormHtmlTests(WebTestCase):
     def test_css_clears_the_floated_legend_for_every_following_element(self):
         self.assertIn("legend~*{clear:both}", self.web.CSS)
 
+    def test_admin_page_has_menu_toggle_before_nav(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
+        html = self.web.page(ident, "Title", "<p>body</p>")
+        self.assertIn('<input type="checkbox" id="navt" class="navt" hidden>', html)
+        self.assertIn('<label for="navt" class="navbtn" aria-label="Menu" title="Menu">☰</label>', html)
+        who = html.index('<span class="who">')
+        navt = html.index('id="navt"')
+        nav = html.index('<nav class="nav"')
+        self.assertLess(who, navt)
+        self.assertLess(navt, nav)
+
+    def test_non_admin_page_has_no_menu_toggle(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "eva", "HTTP_REMOTE_GROUPS": ""})
+        html = self.web.page(ident, "Title", "<p>body</p>")
+        self.assertNotIn('id="navt"', html)
+        self.assertNotIn('class="navbtn"', html)
+
+    def test_css_navbtn_hidden_by_default_and_toggle_rules_in_mobile_block(self):
+        css = self.web.CSS
+        mobile_start = css.index("@media (max-width:640px){")
+        self.assertIn(".navbtn{display:none}", css)
+        self.assertLess(css.index(".navbtn{display:none}"), mobile_start)
+        mobile = css[mobile_start:]
+        self.assertIn(".navt:checked+.navbtn{background:var(--brand-soft);color:var(--brand)}", mobile)
+        self.assertIn(".navt~.nav{display:none}.navt:checked~.nav{display:flex;padding:.3rem 0 .2rem;"
+                      "border-top:1px solid var(--line)}", mobile)
+        self.assertIn(".navbtn{order:3;display:grid;place-items:center;width:44px;height:44px;", mobile)
+        self.assertIn(".navt~.nav a{padding:.75rem .8rem;border-radius:10px}", mobile)
+
+    def test_css_nav_has_header_order_and_is_no_longer_masked_on_mobile(self):
+        css = self.web.CSS
+        self.assertIn(".nav{order:1;display:flex;gap:.3rem;overflow-x:auto;scrollbar-width:none}", css)
+        self.assertIn(".who{order:2;margin-left:auto;color:var(--muted);font-size:.88rem;white-space:nowrap}", css)
+        self.assertNotIn(".tab-bar,.nav{", css)
+        self.assertIn(".tab-bar{-webkit-mask-image:linear-gradient(90deg,#000 80%,transparent);"
+                      "mask-image:linear-gradient(90deg,#000 80%,transparent)}", css)
+
 
 class NavLinksTests(WebTestCase):
     def ident(self, admin):
@@ -1056,6 +1093,43 @@ class AdminUsersTests(WebTestCase):
         self.assertIn("@media (max-width:640px){", self.web.CSS)
         self.assertIn("table.list thead,table.list tr.head{display:none}", self.web.CSS)
         self.assertIn('table.list td[data-label=""]::before{content:none}', self.web.CSS)
+
+    def test_users_table_row_has_cell_classes_and_enabled_user_is_u_on(self):
+        self.write_raw_config({"recipients": [
+            {"id": "u1", "username": "jan", "email": "jan@example.com", "name": "Jan", "enabled": True,
+             "subscriptions": {}}]})
+        status, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertIn('<table class="list users">', body)
+        self.assertIn('<td data-label="Login" class="u-login">jan</td>', body)
+        self.assertIn('<td data-label="E-mail" class="u-mail">jan@example.com</td>', body)
+        self.assertIn('<td data-label="Meno" class="u-name">Jan</td>', body)
+        self.assertIn('data-label="Odber" class="u-subs"', body)
+        self.assertIn('<td data-label="Aktívny" class="u-on">áno</td>', body)
+        self.assertNotIn('class="u-off"', body)
+
+    def test_users_table_disabled_user_has_u_off_and_nie(self):
+        self.write_raw_config({"recipients": [
+            {"id": "u1", "username": "jan", "email": "jan@example.com", "enabled": False, "subscriptions": {}}]})
+        status, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertIn('<td data-label="Aktívny" class="u-off">nie</td>', body)
+        self.assertNotIn('class="u-on"', body)
+
+    def test_css_mobile_users_table_rules_exist_in_the_mobile_block(self):
+        css = self.web.CSS
+        mobile = css[css.index("@media (max-width:640px){"):]
+        self.assertIn("table.list.users tr.head{display:none}", mobile)
+        self.assertIn("table.list.users tr{display:grid;grid-template-columns:minmax(0,1fr) auto;"
+                      "gap:.1rem .8rem;padding:.6rem .9rem;align-items:center}", mobile)
+        self.assertIn("table.list.users td{display:block;grid-column:1;padding:0;text-align:left;"
+                      "overflow-wrap:anywhere}", mobile)
+        self.assertIn("table.list.users td::before{content:none}", mobile)
+        self.assertIn("table.list.users td:empty,table.list.users td.u-login,table.list.users td.u-on{display:none}",
+                      mobile)
+        self.assertIn('table.list.users td.u-off::before{content:"Aktívny: "}', mobile)
+        self.assertIn("table.list.users td.act{grid-column:2;grid-row:1/span 4}", mobile)
+        self.assertIn("table.list.users .row-actions{flex-direction:column;gap:.3rem}", mobile)
 
 
 class AddUserDetailsTests(WebTestCase):
