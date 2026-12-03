@@ -125,8 +125,17 @@ access_control:
 | Kľúč | Vo formulári | Obsah |
 |---|---|---|
 | `email` | E-mail | Pripomienka e-mailom v čase pripomienky (predvolené). |
+| `push` | Mobil (ntfy) | Notifikácia do mobilnej aplikácie ntfy v čase pripomienky. |
 | `invite` | Pozvánka do kalendára (e-mail) | Pozvánka e-mailom, kalendár príjemcu pridá udalosť sám. |
 | `calendar` | Kalendár (odkaz) | Tajný ICS odkaz, ktorý si používateľ pridá do kalendára. |
+
+### Mobil (ntfy)
+
+- Pri prvom uložení odberu s týmto spôsobom dostane príjemca tajnú tému (`recipients[].push_topic`).
+- Tab Mobil ukáže tému, odkaz a aplikácie ntfy. Tlačidlo pošle návod s témou e-mailom, druhé pošle skúšobnú notifikáciu.
+- Server je v nastaveniach admina (tab Mobil), predvolený je verejný `https://ntfy.sh`. Ten vidí text upozornení.
+- Server s prístupovými právami potrebuje token. Aplikácia ho ukladá do súboru `ntfy_token` vedľa `config.json`.
+- Odoslané notifikácie sú v `state.json` pod rovnakým kľúčom ako e-maily s príponou `|push`.
 
 ### Pozvánka do kalendára (e-mail)
 

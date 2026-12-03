@@ -298,7 +298,7 @@ class ChannelsTests(unittest.TestCase):
     """core.CHANNELS backs the calendar feed (see notifier/ics.py and notifier/web.py)."""
 
     def test_channels_known_set(self):
-        self.assertEqual(set(core.CHANNELS), {"email", "invite", "calendar"})
+        self.assertEqual(set(core.CHANNELS), {"email", "push", "invite", "calendar"})
         self.assertEqual(core.DEFAULT_CHANNELS, ["email"])
 
     def test_channels_of_missing_key_defaults_to_email(self):

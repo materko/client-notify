@@ -1,7 +1,7 @@
 """
 - This file holds the parts that all notification modules share.
 - It loads and validates the config, keeps the state file and holds the run lock.
-- It sends e-mail over SMTP and sends the heartbeat to Uptime Kuma.
+- It sends e-mail over SMTP, mobile notifications over ntfy and the heartbeat to Uptime Kuma.
 - It computes when a reminder is due from the reminder rows of a subscription.
 - Module is the base class of a notification module.
 """
@@ -108,6 +108,7 @@ def default_config():
         "smtp": {"host": "", "port": 587, "security": "starttls", "username": "",
                  "password_file": "smtp_password", "from": ""},
         "kuma": {"push_url": ""},
+        "ntfy": {"server": NTFY_SERVER, "token_file": "ntfy_token"},
         "logging": {"level": "INFO", "syslog": False},
         "modules": {k: m.default_settings() for k, m in MODULES.items()},
         "recipients": [],
@@ -164,6 +165,9 @@ def resolve_config(raw, base):
     smtp["password_file"] = resolve(base, smtp.get("password_file", ""))
     log_cfg = cfg.setdefault("logging", {})
     log_cfg["file"] = resolve(base, log_cfg.get("file", ""))
+    ntfy = cfg.setdefault("ntfy", {})
+    ntfy["server"] = (ntfy.get("server") or NTFY_SERVER).rstrip("/")
+    ntfy["token_file"] = resolve(base, ntfy.get("token_file", "ntfy_token"))
     mods = cfg.setdefault("modules", {})
     for key, m in MODULES.items():
         mcfg = mods.setdefault(key, m.default_settings())
@@ -173,7 +177,9 @@ def resolve_config(raw, base):
     return cfg
 
 
-CHANNELS = {"email": "E-mail", "invite": "Pozvánka do kalendára (e-mail)", "calendar": "Kalendár (odkaz)"}
+CHANNELS = {"email": "E-mail", "push": "Mobil (ntfy)", "invite": "Pozvánka do kalendára (e-mail)",
+            "calendar": "Kalendár (odkaz)"}
+NTFY_SERVER = "https://ntfy.sh"
 DEFAULT_CHANNELS = ["email"]
 
 
@@ -387,6 +393,44 @@ class Mailer:
         log.info("mail sent to=%s subject=%r", to, subject)
 
 
+class Pusher:
+    """Send a notification to the mobile app ntfy: a JSON message to the topic of the recipient.
+
+    - The topic is a secret of the recipient (recipients[].push_topic), whoever knows it gets the messages.
+    - A server with access control needs a token in the token file.
+    """
+
+    def __init__(self, cfg, dry_run=False):
+        self.cfg = cfg.get("ntfy") or {}
+        self.dry_run = dry_run
+
+    def server(self):
+        return (self.cfg.get("server") or NTFY_SERVER).rstrip("/")
+
+    def _token(self):
+        path = self.cfg.get("token_file")
+        if path and os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                return f.read().strip()
+        return ""
+
+    def send(self, topic, title, message, click="", tags=()):
+        data = {"topic": topic, "title": title, "message": message, "tags": list(tags)}
+        if click:
+            data["click"] = click
+        if self.dry_run:
+            print(f"----- DRY RUN push to {topic[:6]}***\nTitle: {title}\n\n{message}\n-----")
+            return
+        headers = {"User-Agent": USER_AGENT, "Content-Type": "application/json"}
+        token = self._token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(self.server(), data=json.dumps(data).encode(), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read()
+        log.info("push sent to=%s*** title=%r", topic[:6], title)
+
+
 def recipient_calendar_events(cfg, r, now, channel):
     """Return the calendar events of every allowed subscription of one recipient with the channel.
 
@@ -421,6 +465,7 @@ class RunContext:
         self.settings = cfg["modules"][key]
         self.state = state  # the module part of state.json, the module changes it in place
         self.mailer = mailer
+        self.pusher = Pusher(cfg, dry_run)
         self.now = now
         self.today = now.date()
         self.force = force  # set of words from --force <module>.<word>

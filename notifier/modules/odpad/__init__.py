@@ -500,12 +500,16 @@ def sub_reminders(sub, wtype):
     return core.sorted_reminders((sub.get("reminders_by_type") or {}).get(wtype) or sub["reminders"])
 
 
-def due_reminders(ctx, cal, schedule):
-    """Return {email: [item, ...]} with the reminders that are due now."""
+def due_reminders(ctx, cal, schedule, subscribers=None, suffix="", group="email"):
+    """Return {r[group]: [item, ...]} with the reminders that are due now.
+
+    - Without subscribers the function takes the e-mail subscribers.
+    - suffix ends the key in the state, so every channel keeps its own record of sent reminders.
+    """
     sent = ctx.state.setdefault("sent", {})
     years = [ctx.today.year, ctx.today.year + 1]
     result = {}
-    for r, sub in ctx.email_subscribers:
+    for r, sub in (ctx.email_subscribers if subscribers is None else subscribers):
         for wtype in sub.get("types", []):
             rems = sub_reminders(sub, wtype)
             max_before = max(int(x["days_before"]) for x in rems)
@@ -517,10 +521,10 @@ def due_reminders(ctx, cal, schedule):
                     idx = core.due_reminder(d, rems, ctx.now, deadline)
                     if idx is None:
                         continue
-                    key = f"{core.recipient_key(r)}|{wtype}|{d.isoformat()}|{idx}"
+                    key = f"{core.recipient_key(r)}|{wtype}|{d.isoformat()}|{idx}{suffix}"
                     if key in sent:
                         continue
-                    result.setdefault(r["email"], []).append({
+                    result.setdefault(r[group], []).append({
                         "key": key, "date": d, "type": wtype, "recipient": r,
                         "label": type_label(cal, sub, wtype, detail),
                         "short": cal.get("short_names", {}).get(wtype, wtype),
@@ -559,6 +563,20 @@ def reminder_message(items, today):
     if collection:
         lines += ["Nádoby vyložte večer pred vývozom.", ""]
     lines.append(f"Kalendár: {items[0].get('page_url') or PAGE_URL}")
+    return subject, "\n".join(lines)
+
+
+def push_message(items, today):
+    """Return the title and the short text of a mobile notification."""
+    subject, _ = reminder_message(items, today)
+    items = sorted(items, key=lambda x: (x["date"], x["type"]))
+    dates = sorted({i["date"] for i in items})
+    lines = []
+    for d in dates:
+        names = ", ".join(i["label"] for i in items if i["date"] == d)
+        lines.append(f"{when_words(d, today).capitalize()} ({fmt_date(d)}): {names}" if len(dates) > 1 else names)
+    if any(i["type"] in COLLECTION_TYPES for i in items):
+        lines.append("Nádoby vyložte večer pred vývozom.")
     return subject, "\n".join(lines)
 
 
@@ -862,12 +880,15 @@ class FeatureContext:
         self.settings = ctx.settings["features"][obec_key]
         self.state = ctx.state.setdefault("features", {}).setdefault(obec_key, {})
         self.mailer, self.now, self.today = ctx.mailer, ctx.now, ctx.today
+        self.pusher = getattr(ctx, "pusher", None)
         self.force, self.dry_run = ctx.force, ctx.dry_run
         self.admin_email, self.web_url = ctx.admin_email, ctx.web_url
         self.subscribers = [(r, sub[obec_key]) for r, sub in ctx.subscribers
                             if isinstance(sub, dict) and isinstance(sub.get(obec_key), dict)
                             and obec_key in (((r.get("allowed") or {}).get(Module.key)) or [])]
         self.email_subscribers = [(r, s) for r, s in self.subscribers if "email" in core.channels_of(s)]
+        self.push_subscribers = [(r, s) for r, s in self.subscribers
+                                 if "push" in core.channels_of(s) and r.get("push_topic")]
 
     def admin_mail(self, subject, body):
         if subject.startswith("Odpad:"):
@@ -950,6 +971,19 @@ def run_feature(ctx):
                 send_errors[i["key"]] = (f"odoslanie zlyhalo {fmt_ts(ctx.now.isoformat())}: "
                                          f"{type(e).__name__}: {e}")
     notes.append(f"{sent_count} reminder mail(s)")
+    if ctx.push_subscribers and ctx.pusher:
+        push_count = 0
+        for topic, items in due_reminders(ctx, cal, schedule, ctx.push_subscribers, "|push", "push_topic").items():
+            title, text = push_message(items, ctx.today)
+            try:
+                ctx.pusher.send(topic, title, text, click=ctx.web_url, tags=["wastebasket"])
+                for i in items:
+                    sent[i["key"]] = ctx.now.isoformat(timespec="seconds")
+                push_count += 1
+            except Exception as e:  # the next run tries again until the collection time
+                ok = False
+                log.error("%s: push to %s*** failed: %s", ctx.obec.key, topic[:6], e)
+        notes.append(f"{push_count} push(es)")
     try:
         missed = check_missed(ctx, cal, schedule)
         if missed:

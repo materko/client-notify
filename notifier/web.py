@@ -221,6 +221,66 @@ def sync_invites_later(raw, recipients):
         run_later(invites.sync_now, cfg, keys)
 
 
+def uses_push(r):
+    """Return True when a subscription of the recipient has the mobile channel (ntfy)."""
+    for sub in ((r or {}).get("subscriptions") or {}).values():
+        subs = sub.values() if isinstance(sub, dict) and "types" not in sub else [sub]
+        if any(isinstance(x, dict) and "push" in core.channels_of(x) for x in subs):
+            return True
+    return False
+
+
+def new_push_topic():
+    """Return a new secret ntfy topic (letters, digits, - and _)."""
+    return "cn-" + secrets.token_urlsafe(18)
+
+
+NTFY_APPS = (("Android (Google Play)", "https://play.google.com/store/apps/details?id=io.heckel.ntfy"),
+             ("Android (F-Droid)", "https://f-droid.org/packages/io.heckel.ntfy/"),
+             ("iPhone (App Store)", "https://apps.apple.com/app/ntfy/id1625396347"))
+
+
+def push_guide(cfg, r):
+    """Return the subject and the text of the mail with the secret topic and the steps for the ntfy app."""
+    server = cfg["ntfy"]["server"]
+    lines = [f"Dobrý deň{', ' + r['name'] if r.get('name') else ''},", "",
+             f"upozornenia z aplikácie {APP_TITLE} môžu chodiť do mobilu cez aplikáciu ntfy.", "",
+             "1. Nainštalujte aplikáciu ntfy:"] + [f"   {t}: {u}" for t, u in NTFY_APPS] + [
+             "2. V aplikácii stlačte + (Subscribe to topic) a zadajte tému:", f"   {r['push_topic']}",
+             f"   Server: {server}" + (" (predvolený, netreba meniť)" if server == core.NTFY_SERVER else
+                                       " (zapnite Use another server a zadajte ho)"), "",
+             f"Alebo otvorte v mobile odkaz: {server}/{r['push_topic']}", "",
+             "Téma je tajná. Kto ju pozná, dostáva vaše upozornenia. Tento e-mail nikomu nepreposielajte."]
+    return f"{APP_TITLE} – upozornenia do mobilu", "\n".join(lines)
+
+
+def push_html(ident, raw, r, admin_view):
+    """Return the ntfy topic, the steps and the buttons, or "" without the mobile channel."""
+    if not uses_push(r) or not r.get("push_topic"):
+        return ""
+    server = resolved(raw)["ntfy"]["server"]
+    url = f"{server}/{r['push_topic']}"
+    apps = " · ".join(f'<a href="{esc(u)}">{esc(t)}</a>' for t, u in NTFY_APPS)
+    note = ("" if server == core.NTFY_SERVER else
+            f" V aplikácii zapnite <i>Use another server</i> a zadajte <code>{esc(server)}</code>.")
+    return f"""
+<fieldset><legend>Mobil (ntfy)</legend>
+<p>1. Nainštalujte aplikáciu ntfy: {apps}</p>
+<p>2. V aplikácii stlačte <b>+</b> a zadajte tému:<br><input type="text" readonly value="{esc(r["push_topic"])}" style="width:100%" onclick="this.select()">{note}</p>
+<p>Alebo otvorte v mobile odkaz: <a href="{esc(url)}">{esc(url)}</a></p>
+<p class="muted">Téma je tajná. Kto ju pozná, dostáva vaše upozornenia.</p>
+<button type="submit" class="secondary" form="pushform">Poslať návod e-mailom</button>
+<button type="submit" class="secondary" form="pushform" formaction="/push/test">Poslať skúšobnú notifikáciu</button>
+</fieldset>"""
+
+
+def push_form(ident, r, admin_view):
+    """Return the form of the mobile buttons. It stays outside the main form."""
+    return (f'<form id="pushform" method="post" action="/push/guide">'
+            f'{hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}'
+            f'{hidden("admin_view", "1" if admin_view else "")}</form>')
+
+
 def new_calendar_token():
     return secrets.token_urlsafe(24)
 
@@ -489,6 +549,9 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
     cal = calendar_html(ident, raw, r, admin_view)
     if cal:
         items.append(("kalendar", "Kalendár", cal, ""))
+    mobile = push_html(ident, raw, r, admin_view)
+    if mobile:
+        items.append(("mobil", "Mobil", mobile, ""))
     if errors:
         bad = error_tab(errors)
         items = [(k, t, b, "err" if k == bad else badge) for k, t, b, badge in items]
@@ -500,7 +563,7 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
 {tabs("page", items, active)}
 <div class="actions"><button type="submit">Uložiť</button>
 <button type="submit" class="secondary" formaction="/test-mail">Testovací e-mail</button></div>
-</form>{calendar_form(ident, r, admin_view) if cal else ""}"""
+</form>{calendar_form(ident, r, admin_view) if cal else ""}{push_form(ident, r, admin_view) if mobile else ""}"""
 
 
 def error_tab(errors):
@@ -706,6 +769,8 @@ def save_recipient(ident, form, test_only=False):
             redirect(back, f"Testovací e-mail odišiel na {r['email']}. Nastavenia sa neuložili.")
         if uses_calendar(r) and not r.get("calendar_token"):
             r["calendar_token"] = new_calendar_token()
+        if uses_push(r) and not r.get("push_topic"):
+            r["push_topic"] = new_push_topic()
         if old in raw["recipients"]:
             raw["recipients"][raw["recipients"].index(old)] = r
         else:
@@ -729,6 +794,33 @@ def new_calendar_link(ident, form):
     log.info("calendar link replaced by=%s id=%s", ident.user, r["id"])
     back = with_tab(f"/admin/user?id={r['id']}" if admin_view else "/", "kalendar")
     redirect(back, "Nový odkaz na kalendár je vytvorený. Starý odkaz už nefunguje.")
+
+
+def push_action(ident, form, test=False):
+    """Send the guide mail with the secret topic, or a test notification, for the own record or in the admin view."""
+    raw = read_raw()
+    admin_view = ident.admin and form.get("admin_view") == "1"
+    r = find(raw, rid=form.get("id", "")) if admin_view else find(raw, username=ident.user)
+    if r is None or (not admin_view and r.get("id") != form.get("id", "")) or not r.get("push_topic"):
+        raise Response("404 Not Found", "Používateľ alebo téma neexistuje.")
+    cfg = resolved(raw)
+    back = with_tab(f"/admin/user?id={r['id']}" if admin_view else "/", "mobil")
+    try:
+        if test:
+            core.Pusher(cfg).send(r["push_topic"], f"{APP_TITLE}: skúšobná notifikácia",
+                                  "Upozornenia do mobilu fungujú.", click=cfg.get("web_url") or "")
+        else:
+            if not cfg["smtp"].get("host") or not cfg["smtp"].get("from"):
+                raise Response("400 Bad Request", "SMTP ešte nie je nastavené. Požiadajte admina.")
+            subject, body = push_guide(cfg, r)
+            core.Mailer(cfg).send(r["email"], subject, body)
+    except Response:
+        raise
+    except Exception as e:
+        log.error("push %s for id=%s failed: %s", "test" if test else "guide", r["id"], e)
+        raise Response("502 Bad Gateway", f"Odoslanie zlyhalo: {e}")
+    log.info("push %s by=%s id=%s", "test" if test else "guide", ident.user, r["id"])
+    redirect(back, "Skúšobná notifikácia odišla." if test else f"Návod odišiel na {r['email']}.")
 
 
 def send_test_mail(raw, r):
@@ -835,6 +927,7 @@ def view_settings(ident, raw, query, errors=(), form=None):
     smtp = raw.get("smtp", {})
     has_pw = bool(cfg["smtp"].get("password_file")) and os.path.exists(cfg["smtp"]["password_file"])
     has_kuma = bool((raw.get("kuma") or {}).get("push_url"))
+    has_ntfy_token = os.path.exists(cfg["ntfy"]["token_file"])
     state = core.load_json_or_empty(cfg["state_file"])
     f = form or {}
 
@@ -869,9 +962,16 @@ def view_settings(ident, raw, query, errors=(), form=None):
 <label>Push URL {"(uložená, prázdne pole = nemeniť)" if has_kuma else "(nie je uložená)"}<br><input type="password" name="kuma_push_url" autocomplete="off"></label>
 {checkbox("kuma_clear", "Zmazať push URL", False)}
 </fieldset>"""
+    ntfy_html = f"""<fieldset><legend>Mobil (ntfy)</legend>
+<label>Server ntfy (predvolený {core.NTFY_SERVER})<br><input type="url" name="ntfy_server" value="{val("ntfy_server", (raw.get("ntfy") or {}).get("server") or core.NTFY_SERVER)}"></label>
+<label>Prístupový token {"(uložený, prázdne pole = nemeniť)" if has_ntfy_token else "(nie je uložený, verejný server ho nepotrebuje)"}<br><input type="password" name="ntfy_token" autocomplete="off"></label>
+{checkbox("ntfy_token_clear", "Zmazať token", False)}
+<p class="muted">Server ntfy.sh je verejný: vidí text upozornení. Téma každého používateľa je tajná a náhodná.</p>
+</fieldset>"""
     items = [("stav", "Stav", f'<div class="table-wrap"><table class="kv">{status_html}</table></div>', ""),
              ("vseobecne", "Všeobecné", general, ""), ("smtp", "SMTP", smtp_html, "ok" if smtp.get("host") else "off"),
-             ("moduly", "Moduly", modules, ""), ("monitoring", "Monitoring", kuma_html, "ok" if has_kuma else "off")]
+             ("moduly", "Moduly", modules, ""), ("mobil", "Mobil", ntfy_html, ""),
+             ("monitoring", "Monitoring", kuma_html, "ok" if has_kuma else "off")]
     active = f.get("tab_settings") or query.get("tab")
     body = f"""<form method="post" action="/admin/settings" data-guard>{hidden("csrf", csrf_token(ident.user))}
 {tabs("settings", items, active)}
@@ -896,6 +996,9 @@ def save_settings(ident, form):
         web_url = form.get("web_url", "").strip()
         if web_url and not web_url.startswith(("http://", "https://")):
             errors.append("Adresa Web UI musí začínať http:// alebo https://.")
+        ntfy_server = (form.get("ntfy_server", "").strip() or core.NTFY_SERVER).rstrip("/")
+        if not ntfy_server.startswith(("http://", "https://")):
+            errors.append("Server ntfy musí začínať http:// alebo https://.")
         kuma = form.get("kuma_push_url", "").strip()
         if kuma and not kuma.startswith(("http://", "https://")):
             errors.append("Push URL musí začínať http:// alebo https://.")
@@ -920,6 +1023,14 @@ def save_settings(ident, form):
         elif "smtp_password_clear" in form and os.path.exists(pw_path):
             os.remove(pw_path)
         raw.pop("late_limit_hours", None)  # replaced by the event time of each module
+        ntfy = raw.setdefault("ntfy", {})
+        ntfy["server"] = ntfy_server
+        ntfy.setdefault("token_file", "ntfy_token")
+        token_path = resolved(raw)["ntfy"]["token_file"]
+        if form.get("ntfy_token"):
+            write_secret_file(token_path, form["ntfy_token"])
+        elif "ntfy_token_clear" in form and os.path.exists(token_path):
+            os.remove(token_path)
         if kuma:
             raw.setdefault("kuma", {})["push_url"] = kuma
         elif "kuma_clear" in form:
@@ -950,7 +1061,8 @@ POST_ROUTES = {"/save": lambda i, f: save_recipient(i, f),
                "/test-mail": lambda i, f: save_recipient(i, f, test_only=True),
                "/admin/users/add": add_user, "/admin/users/delete": delete_user,
                "/admin/settings": save_settings, "/admin/test-mail": admin_test_mail,
-               "/calendar/new": new_calendar_link}
+               "/calendar/new": new_calendar_link,
+               "/push/guide": push_action, "/push/test": lambda i, f: push_action(i, f, test=True)}
 
 
 def log_path(path):
