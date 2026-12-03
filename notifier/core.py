@@ -117,10 +117,34 @@ def load_config(path):
     return resolve_config(load_json(path), os.path.dirname(os.path.abspath(path)))
 
 
-def resolve_config(raw, base):
-    """Return a copy of the config with absolute paths and the settings of every module."""
+def migrate(raw):
+    """Change an older raw config to the current format in place. Return raw."""
     from .modules import MODULES
-    cfg = json.loads(json.dumps(raw))
+    for m in MODULES.values():
+        m.migrate(raw)
+    return raw
+
+
+def allowed_features(r, key, module, settings, admin=False):
+    """Return the feature keys of a module that a recipient may use, or None for a module without features.
+
+    - An admin may use every enabled feature.
+    - Other users may use the enabled features in recipients[].allowed.<module>.
+    """
+    feats = module.features(settings)
+    if not feats:
+        return None
+    enabled = [k for k, _, on in feats if on]
+    if admin:
+        return enabled
+    granted = set(((r.get("allowed") or {}).get(key)) or [])
+    return [k for k in enabled if k in granted]
+
+
+def resolve_config(raw, base):
+    """Return a migrated copy of the config with absolute paths and the settings of every module."""
+    from .modules import MODULES
+    cfg = migrate(json.loads(json.dumps(raw)))
     cfg["_base_dir"] = base
     cfg["state_file"] = resolve(base, cfg.get("state_file", "state.json"))
     smtp = cfg.setdefault("smtp", {})
@@ -357,6 +381,16 @@ class Module:
     def resolve_settings(self, settings, data_dir):
         """Make paths in the module settings absolute. data_dir is the directory of state.json."""
 
+    def migrate(self, raw):
+        """Change an older raw config (settings and subscriptions of this module) to the current format."""
+
+    def features(self, settings):
+        """Return [(key, title, enabled)] of the features an admin can allow per user.
+
+        - An empty list means the module has no features: every user can use the whole module.
+        """
+        return []
+
     def subscription_errors(self, sub, settings, who):
         return []
 
@@ -365,8 +399,11 @@ class Module:
         """Do the work of one run. Return (ok, [short notes]). ok=False shows "down" in Kuma."""
         return True, []
 
-    def upcoming(self, cfg, sub, today, days):
-        """Return [(date, label, source)] with the next events of one subscription."""
+    def upcoming(self, cfg, sub, today, days, features=None):
+        """Return [(date, label, source)] with the next events of one subscription.
+
+        - features is None for a module without features, else the list of allowed feature keys.
+        """
         return []
 
     # web UI
@@ -374,12 +411,15 @@ class Module:
         """Return a short text for the list of users."""
         return self.title
 
-    def form_html(self, cfg, sub, prefix):
+    def form_html(self, cfg, sub, prefix, features=None):
         """Return the HTML inputs of a subscription. Every input name starts with prefix."""
         return ""
 
-    def form_parse(self, form, old_sub, cfg, prefix):
-        """Return the subscription from the form, or None when the user does not subscribe."""
+    def form_parse(self, form, old_sub, cfg, prefix, features=None):
+        """Return the subscription from the form, or None when the user does not subscribe.
+
+        - The subscription of a feature outside features stays as it is in old_sub.
+        """
         return None
 
     def settings_html(self, settings, form, prefix):

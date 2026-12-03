@@ -1,6 +1,9 @@
 """
-- This module sends reminders about waste collection in Chorvátsky Grob.
-- Every sheets.interval_days days the module downloads the Google Sheets tables from the web page.
+- This module sends reminders about waste collection in several municipalities (features, see OBCE).
+- Each municipality (obec) has its own settings, state, local table copy and calendar JSON.
+- An admin allows each municipality per user in recipients[].allowed.odpad.
+- Chorvátsky Grob publishes Google Sheets tables, Zohor publishes HTML tables on the web page.
+- Every sheets.interval_days days the module downloads the tables from the web page.
 - The module keeps a local copy of the tables and uses it when a download fails.
 - Without a local copy the module uses the PDF data in calendar_data.json.
 - A failed download or a changed table causes an e-mail to the admin.
@@ -16,6 +19,7 @@ import collections
 import csv
 import datetime as dt
 import hashlib
+import html.parser
 import io
 import logging
 import os
@@ -32,6 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MONTHS = ["Január", "Február", "Marec", "Apríl", "Máj", "Jún", "Júl", "August",
           "September", "Október", "November", "December"]
 PAGE_URL = "https://www.chorvatskygrob.sk/21931/odpadovy-kalendar"
+ZOHOR_URL = "https://www.obeczohor.sk/18908/komunalny-odpad"
 PAGE_FAIL_LIMIT = 24  # consecutive failed page checks before the run reports a failure
 
 SHEET_CODES = {"F52", "F26", "F12", "F6", "PKV", "PAP", "BIO", "KU"}
@@ -143,17 +148,158 @@ def download_tables(url, cal):
     return tables
 
 
+# ----------------------------------------------------------------- Zohor ---
+
+ZOHOR_COLUMNS = [("1 x mesa", "M1"), ("2 x mesa", "M2"), ("plast", "PKV"), ("papier", "PAP")]
+ZOHOR_DATE_RE = re.compile(r"^(\d{1,2})\.(\d{1,2})\.(\d{2}|\d{4})$")
+
+
+class TableParser(html.parser.HTMLParser):
+    """Collect the text of every cell of every <table> as [[row cells]] per table."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tables, self._row, self._cell = [], None, None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.tables.append([])
+        elif tag == "tr" and self.tables:
+            self._row = []
+            self.tables[-1].append(self._row)
+        elif tag in ("td", "th") and self._row is not None:
+            self._cell = []
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._cell is not None:
+            self._row.append(" ".join("".join(self._cell).split()))
+            self._cell = None
+        elif tag == "tr":
+            self._row = None
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+
+
+def zohor_rows(table):
+    """Return [(day, month, year or None, [codes])] of one Zohor table, or [] for another table.
+
+    - The header row gives the columns: DÁTUM, Deň, 1 x mesačne, 2 x mesačne, PLASTY, PAPIER.
+    - A cell with X marks a collection.
+    """
+    header = next((row for row in table if any("dátum" in c.lower() for c in row)), None)
+    if header is None:
+        return []
+    columns = {}
+    for idx, cell in enumerate(header):
+        low = cell.lower()
+        for word, code in ZOHOR_COLUMNS:
+            if word in low:
+                columns[idx] = code
+    if "PKV" not in columns.values():
+        return []
+    out = []
+    for row in table:
+        m = ZOHOR_DATE_RE.match(row[0]) if row else None
+        if not m:
+            continue
+        year = int(m.group(3)) if m.group(3) else None
+        year = year + 2000 if year is not None and year < 100 else year
+        codes = [code for idx, code in columns.items() if idx < len(row) and row[idx].upper() == "X"]
+        out.append((int(m.group(1)), int(m.group(2)), year, codes))
+    return out
+
+
+def zohor_tables_csv(html_text):
+    """Return {year: normalised CSV text "date,codes"} from all Zohor tables on the page.
+
+    - A row whose year differs from the most common year of its table is a typo and gets that year.
+    """
+    p = TableParser()
+    p.feed(html_text)
+    by_year = {}
+    for table in p.tables:
+        rows = zohor_rows(table)
+        if not rows:
+            continue
+        year = collections.Counter(y for _, _, y, _ in rows).most_common(1)[0][0]
+        for day, month, y, codes in rows:
+            if y != year:
+                log.warning("Zohor table: date %d.%d.%s corrected to year %d", day, month, y, year)
+            if codes:
+                by_year.setdefault(year, {}).setdefault(dt.date(year, month, day), set()).update(codes)
+    return {year: "".join(f"{d.isoformat()},{' '.join(sorted(c))}\n" for d, c in sorted(days.items()))
+            for year, days in by_year.items()}
+
+
+def parse_zohor(csv_text, cal):
+    """Parse the normalised CSV of one Zohor year. Return the same shape as parse_sheet()."""
+    codes = {}
+    for row in csv.reader(io.StringIO(csv_text)):
+        if len(row) < 2:
+            continue
+        d = dt.date.fromisoformat(row[0])
+        for code in row[1].split():
+            codes.setdefault(code, []).append(d)
+    if not codes:
+        raise ValueError("empty Zohor table")
+    year = min(d for ds in codes.values() for d in ds).year
+    return {"year": year, "area": next(iter(cal["zko"]["areas"])), "codes": codes,
+            "events": [], "seko": {}}
+
+
+def download_zohor_tables(url, cal):
+    """Download the Zohor page and read its HTML tables. Return {"year|area": {"url", "csv"}}."""
+    page = core.http_get(url).decode("utf-8", "replace")
+    by_year = zohor_tables_csv(page)
+    if not by_year:
+        raise RuntimeError("no waste table on the page")
+    area = next(iter(cal["zko"]["areas"]))
+    return {f"{year}|{area}": {"url": url, "csv": text} for year, text in sorted(by_year.items())}
+
+
+# ---------------------------------------------------------------- obce ---
+
+class Obec:
+    """One municipality: a feature of the module with its own source, calendar JSON and state."""
+
+    def __init__(self, key, title, page_url, calendar_name, cache_name, download, parse, pdf_pattern=None):
+        self.key, self.title, self.page_url = key, title, page_url
+        self.calendar_name, self.cache_name = calendar_name, cache_name
+        self.download, self.parse = download, parse
+        self.pdf_pattern = pdf_pattern  # only these PDF links count in the page check (None = all)
+
+    def default_settings(self):
+        return {"enabled": True, "page_check": {"url": self.page_url, "interval_hours": 24},
+                "sheets": {"enabled": True, "interval_days": 7}}
+
+
+OBCE = {
+    "chorvatsky_grob": Obec("chorvatsky_grob", "Chorvátsky Grob", PAGE_URL, "calendar_data.json",
+                            "sheets_cache.json", download_tables, parse_sheet),
+    "zohor": Obec("zohor", "Zohor", ZOHOR_URL, "zohor_data.json", os.path.join("zohor", "tables_cache.json"),
+                  download_zohor_tables, parse_zohor, pdf_pattern=r"KO_a_SZ|rozpis|zvoz"),
+}
+DEFAULT_OBEC = "chorvatsky_grob"
+
+
+def obec_of(settings):
+    """Return the Obec of resolved feature settings."""
+    return OBCE[settings.get("obec", DEFAULT_OBEC)]
+
+
 def table_title(cal, key):
     year, area = key.split("|")
     return f"{cal['zko']['areas'][area]['name']} {year}"
 
 
-def table_changes(cal, key, old_csv, new_csv):
+def table_changes(cal, key, old_csv, new_csv, parse=parse_sheet):
     """Return text lines with the date changes between two versions of one table."""
     title = table_title(cal, key)
     if old_csv is None:
         return [f"  + nová tabuľka: {title}"]
-    old, new = parse_sheet(old_csv, cal), parse_sheet(new_csv, cal)
+    old, new = parse(old_csv, cal), parse(new_csv, cal)
     lines = []
     for code in sorted(set(old["codes"]) | set(new["codes"])):
         a, b = set(old["codes"].get(code, [])), set(new["codes"].get(code, []))
@@ -172,7 +318,8 @@ def table_changes(cal, key, old_csv, new_csv):
 def refresh_tables(ctx, cal, force=False):
     """Download the tables every sheets.interval_days days. Return a note for Kuma."""
     sc, state, now = ctx.settings["sheets"], ctx.state, ctx.now
-    url = ctx.settings["page_check"].get("url", PAGE_URL)
+    obec = obec_of(ctx.settings)
+    url = ctx.settings["page_check"].get("url", obec.page_url)
     if sc.get("enabled", True) is False:
         return "tables off"
     if not force:
@@ -185,7 +332,7 @@ def refresh_tables(ctx, cal, force=False):
     cache = core.load_json_or_empty(sc["cache_file"])
     old_tables = cache.get("tables", {})
     try:
-        new_tables = download_tables(url, cal)
+        new_tables = obec.download(url, cal)
     except Exception as e:
         state["sheets_failed_at"] = now.isoformat(timespec="seconds")
         log.warning("table download failed: %s", e)
@@ -202,7 +349,7 @@ def refresh_tables(ctx, cal, force=False):
     for key, t in sorted(new_tables.items()):
         old = old_tables.get(key)
         if old is None or old["csv"] != t["csv"]:
-            changes += table_changes(cal, key, old and old["csv"], t["csv"])
+            changes += table_changes(cal, key, old and old["csv"], t["csv"], obec.parse)
     if changes and old_tables:
         log.warning("tables changed: %s", "; ".join(c.strip() for c in changes))
         ctx.admin_mail("Odpad: zmena tabuliek odpadového kalendára",
@@ -226,10 +373,16 @@ def refresh_tables(ctx, cal, force=False):
 # -------------------------------------------------------------- calendar ---
 
 def zko_dates(cal, year, area, frequency):
-    """Return the ZKO dates of one year from the rule in calendar_data.json."""
+    """Return the ZKO dates of one year from the calendar JSON.
+
+    - A year with "zko_dates" lists the dates per frequency (Zohor).
+    - Else the weekday rule of the area with the week parity and the holiday moves gives the dates.
+    """
     ydata = cal["years"].get(str(year))
     if ydata is None:
         return []
+    if "zko_dates" in ydata:
+        return [dt.date.fromisoformat(d) for d in (ydata["zko_dates"].get(frequency) or [])]
     weekday = cal["zko"]["areas"][area]["weekday"]
     day = dt.date(year, 1, 1)
     while day.weekday() != weekday:
@@ -251,12 +404,12 @@ def zko_dates(cal, year, area, frequency):
 class Schedule:
     """Dates per year: from a table when one exists, else from calendar_data.json."""
 
-    def __init__(self, cal, tables):
+    def __init__(self, cal, tables, parse=parse_sheet):
         self.cal = cal
         self.tables = {}  # year -> {area: parsed table}
         for key, t in (tables or {}).items():
             try:
-                p = parse_sheet(t["csv"], cal)
+                p = parse(t["csv"], cal)
             except Exception as e:
                 log.warning("local table %s is not readable: %s", key, e)
                 continue
@@ -311,7 +464,12 @@ def load_schedule(settings):
     cal = load_calendar(settings)
     sc = settings["sheets"]
     cache = core.load_json_or_empty(sc["cache_file"]) if sc.get("enabled", True) else {}
-    return Schedule(cal, cache.get("tables", {}))
+    return Schedule(cal, cache.get("tables", {}), obec_of(settings).parse)
+
+
+def page_url_of(settings):
+    """Return the web page of the municipality from resolved feature settings."""
+    return (settings.get("page_check") or {}).get("url") or obec_of(settings).page_url
 
 
 def type_label(cal, sub, wtype, detail=""):
@@ -368,6 +526,7 @@ def due_reminders(ctx, cal, schedule):
                         "short": cal.get("short_names", {}).get(wtype, wtype),
                         "area": area_name(cal, sub),
                         "collection_at": collection_time(sub).strftime("%H:%M"),
+                        "page_url": page_url_of(ctx.settings),
                     })
     return result
 
@@ -399,7 +558,7 @@ def reminder_message(items, today):
         lines.append("")
     if collection:
         lines += ["Nádoby vyložte večer pred vývozom.", ""]
-    lines.append(f"Kalendár: {PAGE_URL}")
+    lines.append(f"Kalendár: {items[0].get('page_url') or PAGE_URL}")
     return subject, "\n".join(lines)
 
 
@@ -484,7 +643,7 @@ def reminder_html(items, today, web_url=""):
 </table></td></tr>
 {hint}
 <tr><td align="center" style="padding:22px 28px 26px;">
-<a href="{esc(PAGE_URL)}" style="display:inline-block;background:{HTML_GREEN};color:#ffffff;text-decoration:none;font-size:15px;font-weight:600;padding:12px 22px;border-radius:8px;">Odpadový kalendár obce</a>
+<a href="{esc(items[0].get("page_url") or PAGE_URL)}" style="display:inline-block;background:{HTML_GREEN};color:#ffffff;text-decoration:none;font-size:15px;font-weight:600;padding:12px 22px;border-radius:8px;">Odpadový kalendár obce</a>
 </td></tr>
 <tr><td style="padding:16px 28px 22px;border-top:1px solid #e5e7eb;font-size:12px;line-height:1.6;color:#6b7280;">
 Túto pripomienku posiela {esc(core.APP_NAME)} podľa vášho odberu.<br>
@@ -496,11 +655,15 @@ Druhy odpadu, čas pripomienky a čas vývozu zmeníte v {settings}.
 
 # ------------------------------------------------------------ page check ---
 
-def page_fingerprint(url):
-    """Return {PDF URL: sha256} for the PDF files on the page."""
+def page_fingerprint(url, pattern=None):
+    """Return {PDF URL: sha256} for the PDF files on the page.
+
+    - With pattern only the PDF links that match the regular expression count (e.g. the collection plans).
+    """
     html = core.http_get(url).decode("utf-8", "replace")
     links = sorted({urllib.parse.urljoin(url, h)
-                    for h in re.findall(r'href="([^"]+\.pdf)"', html, re.I)})
+                    for h in re.findall(r'href="([^"]+\.pdf)"', html, re.I)
+                    if not pattern or re.search(pattern, h, re.I)})
     if not links:
         raise RuntimeError("no PDF link found on the page")
     return {link: hashlib.sha256(core.http_get(link, timeout=60)).hexdigest() for link in links}
@@ -521,12 +684,13 @@ def describe_change(old, new):
 def check_page(ctx, force=False):
     """Compare the PDF calendars every page_check.interval_hours hours. Return False on failure."""
     pc, state, now = ctx.settings["page_check"], ctx.state, ctx.now
-    url = pc.get("url", PAGE_URL)
+    obec = obec_of(ctx.settings)
+    url = pc.get("url", obec.page_url)
     interval = dt.timedelta(hours=float(pc.get("interval_hours", 24)))
     if not force and not core.is_due(state.get("page_checked_at"), now, interval):
         return True
     try:
-        new = page_fingerprint(url)
+        new = page_fingerprint(url, obec.pdf_pattern)
     except Exception as e:  # network or HTML problem: try again in the next run
         state["page_fail_count"] = state.get("page_fail_count", 0) + 1
         log.warning("page check failed (%d in a row): %s", state["page_fail_count"], e)
@@ -562,7 +726,7 @@ def check_page(ctx, force=False):
             if to == ctx.admin_email:
                 ctx.admin_mail("Odpad: zmena odpadového kalendára", admin_body)
             else:
-                ctx.mailer.send(to, "Zmena odpadového kalendára obce", user_body)
+                ctx.mailer.send(to, f"Zmena odpadového kalendára obce {obec.title}", user_body)
         except Exception as e:
             ok = False
             log.error("change mail to %s failed: %s", to, e)
@@ -682,6 +846,246 @@ def fmt_ts(v):
     return v.replace("T", " ")[:16] if v else "–"
 
 
+# ------------------------------------------------------------- features ---
+
+class FeatureContext:
+    """The run context of one municipality: its settings, its state and its allowed subscribers.
+
+    - The functions of this module take a FeatureContext as ctx.
+    - Admin mail subjects "Odpad: ..." become "Odpad <obec>: ...".
+    """
+
+    def __init__(self, ctx, obec_key):
+        self.base = ctx
+        self.obec = OBCE[obec_key]
+        self.title = self.obec.title
+        self.settings = ctx.settings["features"][obec_key]
+        self.state = ctx.state.setdefault("features", {}).setdefault(obec_key, {})
+        self.mailer, self.now, self.today = ctx.mailer, ctx.now, ctx.today
+        self.force, self.dry_run = ctx.force, ctx.dry_run
+        self.admin_email, self.web_url = ctx.admin_email, ctx.web_url
+        self.subscribers = [(r, sub[obec_key]) for r, sub in ctx.subscribers
+                            if isinstance(sub, dict) and isinstance(sub.get(obec_key), dict)
+                            and obec_key in (((r.get("allowed") or {}).get(Module.key)) or [])]
+
+    def admin_mail(self, subject, body):
+        if subject.startswith("Odpad:"):
+            subject = f"Odpad {self.title}:" + subject[len("Odpad:"):]
+        self.base.admin_mail(subject, body)
+
+
+def migrate_state(state):
+    """Move the state of the single-municipality version into features.chorvatsky_grob (in place)."""
+    old = {k: state.pop(k) for k in list(state) if k != "features"}
+    if old:
+        state.setdefault("features", {}).setdefault(DEFAULT_OBEC, {}).update(old)
+
+
+def feature_sub_errors(sub, settings, who):
+    """Return the errors of the subscription of one municipality."""
+    cal = load_calendar(settings)
+    errors = []
+    if not isinstance(sub, dict):
+        return [f"{who}: neplatný odber"]
+    types = set(cal["types"])
+    for t in sub.get("types", []):
+        if t not in types:
+            errors.append(f"{who}: neznámy typ '{t}' (povolené: {sorted(types)})")
+    z = sub.get("zko") or {}
+    if "zko" in sub.get("types", []) or z:
+        if z.get("area") not in cal["zko"]["areas"]:
+            errors.append(f"{who}: vyberte oblasť (zko.area: {sorted(cal['zko']['areas'])})")
+    if "zko" in sub.get("types", []) and z.get("frequency") not in cal["zko"]["frequencies"]:
+        errors.append(f"{who}: vyberte frekvenciu zmesového odpadu "
+                      f"(zko.frequency: {sorted(cal['zko']['frequencies'])})")
+    core.check_reminders(who, sub.get("reminders"), errors)
+    for t, rems in (sub.get("reminders_by_type") or {}).items():
+        if t not in types:
+            errors.append(f"{who}: reminders_by_type má neznámy typ '{t}'")
+        core.check_reminders(f"{who} ({t})", rems, errors)
+    try:
+        limit = collection_time(sub)
+    except (ValueError, TypeError):
+        errors.append(f"{who}: neplatný čas vývozu '{sub.get('collection_at')}' (tvar HH:MM)")
+    if not errors:
+        for rem in [*(sub.get("reminders") or []),
+                    *[x for rems in (sub.get("reminders_by_type") or {}).values() for x in rems]]:
+            if int(rem["days_before"]) <= 0 and dt.time.fromisoformat(rem.get("at", "18:00")) >= limit:
+                errors.append(f"{who}: pripomienka v deň vývozu o {rem.get('at', '18:00')} nie je pred "
+                              f"časom vývozu {limit.strftime('%H:%M')}. Zmeňte čas vývozu na neskorší "
+                              f"alebo pripomienku na skorší čas.")
+    return errors
+
+
+def run_feature(ctx):
+    """Do the work of one run for one municipality. Return (ok, [short notes])."""
+    cal = load_calendar(ctx.settings)
+    ok, notes = True, []
+    try:
+        notes.append(refresh_tables(ctx, cal, force="tables" in ctx.force))
+    except Exception as e:  # e.g. the admin mail failed: the next run tries again
+        ok = False
+        notes.append("table refresh error")
+        log.error("%s: table refresh failed: %s", ctx.obec.key, e)
+    schedule = load_schedule(ctx.settings)
+
+    sent_count = 0
+    sent = ctx.state.setdefault("sent", {})
+    send_errors = ctx.state.setdefault("send_errors", {})
+    for email, items in due_reminders(ctx, cal, schedule).items():
+        subject, body = reminder_message(items, ctx.today)
+        html = reminder_html(items, ctx.today, ctx.web_url)
+        try:
+            ctx.mailer.send(email, subject, body, html=html)
+            for i in items:
+                sent[i["key"]] = ctx.now.isoformat(timespec="seconds")
+                send_errors.pop(i["key"], None)
+            sent_count += 1
+        except Exception as e:  # the next run tries again until the collection time
+            ok = False
+            log.error("%s: reminder mail to %s failed: %s", ctx.obec.key, email, e)
+            for i in items:
+                send_errors[i["key"]] = (f"odoslanie zlyhalo {fmt_ts(ctx.now.isoformat())}: "
+                                         f"{type(e).__name__}: {e}")
+    notes.append(f"{sent_count} reminder mail(s)")
+    try:
+        missed = check_missed(ctx, cal, schedule)
+        if missed:
+            ok = False
+            notes.append(f"{missed} missed reminder(s)")
+    except Exception as e:  # the admin mail failed: the next run reports the same reminders
+        ok = False
+        notes.append("missed-reminder mail failed")
+        log.error("%s: missed-reminder mail failed: %s", ctx.obec.key, e)
+
+    if not check_page(ctx, force="page" in ctx.force):
+        ok = False
+        notes.append("page check failed")
+    for name, check in (("coverage", check_calendar_coverage), ("mismatch", check_pdf_vs_tables)):
+        try:
+            check(ctx, cal, schedule)
+        except Exception as e:
+            ok = False
+            notes.append(f"{name} check failed")
+            log.error("%s: %s check failed: %s", ctx.obec.key, name, e)
+
+    cutoff = (ctx.today - dt.timedelta(days=60)).isoformat()
+    ctx.state["sent"] = {k: v for k, v in sent.items() if k.split("|")[2] >= cutoff}
+    ctx.state["send_errors"] = {k: v for k, v in send_errors.items() if k.split("|")[2] >= cutoff}
+    return ok, notes
+
+
+def feature_upcoming(settings, sub, today, days):
+    """Return [(date, label, source)] of one municipality subscription."""
+    if not sub.get("types") or feature_sub_errors(sub, settings, "x"):
+        return []
+    cal = load_calendar(settings)
+    schedule = load_schedule(settings)
+    title = obec_of(settings).title
+    rows = []
+    for wtype in sub["types"]:
+        for year in (today.year, today.year + 1):
+            for d, detail in schedule.items(sub, wtype, year):
+                if today <= d <= today + dt.timedelta(days=days):
+                    rows.append((d, f"{title}: {type_label(cal, sub, wtype, detail)}", schedule.source(year)))
+    return rows
+
+
+def feature_form_html(cal, sub, prefix):
+    """Return the inputs of the subscription of one municipality. Every input name starts with prefix."""
+    sub = sub or {"types": [], "reminders": [{"days_before": 1, "at": "18:00"}]}
+    z = sub.get("zko") or {}
+    types = "".join(checkbox(f"{prefix}type_{t}", label, t in sub.get("types", []))
+                    for t, label in cal["types"].items())
+    area_list = list(cal["zko"]["areas"].items())
+    freqs = [("", "–")] + list(cal["zko"]["frequencies"].items())
+    if len(area_list) == 1:  # one area: no choice, the field is hidden
+        area_html = f'<input type="hidden" name="{prefix}zko_area" value="{esc(area_list[0][0])}">'
+        area_note = ""
+    else:
+        areas = [("", "– bez oblasti –")] + [(k, a["name"]) for k, a in area_list]
+        area_html = (f'<label>Oblasť<br><select name="{prefix}zko_area">'
+                     f'{options(areas, z.get("area", ""))}</select></label>')
+        area_note = '<p class="muted">Oblasť určuje aj tabuľku obce, z ktorej idú ostatné termíny.</p>'
+    by_type = ""
+    if sub.get("reminders_by_type"):
+        by_type = ('<p class="muted">Tento odber má aj samostatné časy pre: '
+                   + esc(", ".join(sub["reminders_by_type"])) + " (upravuje sa v config.json).</p>")
+    return f"""
+<h3>Odber</h3><p class="muted">Bez zaškrtnutého druhu odpadu nemáte odber v tejto obci.</p>{types}
+<h3>Zmesový odpad</h3>
+{area_html}
+<label>Frekvencia vývozu zmesového odpadu<br><select name="{prefix}zko_frequency">{options(freqs, z.get("frequency", ""))}</select></label>
+{area_note}
+<h3>Čas vývozu</h3>
+<label>Vývoz začína v deň vývozu o<br><input type="time" name="{prefix}collection_at" required value="{esc(sub.get("collection_at") or DEFAULT_COLLECTION_AT)}"></label>
+<p class="muted">Pripomienka, ktorá sa neodošle do tohto času (napríklad pre chybu servera), sa už nepošle.</p>
+<h3>Kedy poslať pripomienku</h3>{reminder_rows(prefix, sub.get("reminders"))}{by_type}"""
+
+
+def feature_form_parse(cal, form, old_sub, prefix):
+    """Return the subscription of one municipality from the form, or None without a checked type."""
+    types = [t for t in cal["types"] if f"{prefix}type_{t}" in form]
+    if not types:
+        return None
+    sub = dict(old_sub or {})
+    sub["types"] = types
+    area, freq = form.get(f"{prefix}zko_area", ""), form.get(f"{prefix}zko_frequency", "")
+    if area:
+        sub["zko"] = {"area": area, "frequency": freq} if freq else {"area": area}
+    else:
+        sub.pop("zko", None)
+    sub["reminders"] = parse_reminders(form, prefix)
+    at = form.get(f"{prefix}collection_at", "").strip()
+    try:
+        sub["collection_at"] = dt.time.fromisoformat(at).strftime("%H:%M") if at else DEFAULT_COLLECTION_AT
+    except ValueError:
+        sub["collection_at"] = at  # feature_sub_errors reports the bad value
+    return sub
+
+
+def feature_settings_html(settings, form, prefix):
+    """Return the admin inputs of one municipality. Every input name starts with prefix."""
+    pc, sh = settings.get("page_check", {}), settings.get("sheets", {})
+
+    def val(name, current):
+        return esc(form.get(prefix + name, current))
+
+    return f"""
+{checkbox(prefix + "enabled", "Obec je zapnutá", settings.get("enabled", True))}
+<label>Kontrola PDF každých (hodín)<br><input type="number" name="{prefix}pdf_interval_hours" min="1" max="168" value="{val("pdf_interval_hours", pc.get("interval_hours", 24))}"></label>
+{checkbox(prefix + "sheets_enabled", "Čítať tabuľky obce", sh.get("enabled", True))}
+<label>Stiahnuť tabuľky každých (dní)<br><input type="number" name="{prefix}sheets_interval_days" min="1" max="60" value="{val("sheets_interval_days", sh.get("interval_days", 7))}"></label>"""
+
+
+def feature_settings_parse(form, settings, prefix, title, errors):
+    """Update the raw settings of one municipality from the form. Append error texts to errors."""
+    n = len(errors)
+    pdf_h = number_field(form, prefix + "pdf_interval_hours", 1, 168, f"{title}: kontrola PDF", errors)
+    sheet_d = number_field(form, prefix + "sheets_interval_days", 1, 60, f"{title}: tabuľky", errors)
+    if len(errors) > n:
+        return
+    settings["enabled"] = prefix + "enabled" in form
+    settings.setdefault("page_check", {})["interval_hours"] = pdf_h
+    settings.setdefault("sheets", {}).update({"enabled": prefix + "sheets_enabled" in form,
+                                              "interval_days": sheet_d})
+
+
+def feature_status_rows(settings, state):
+    """Return [(label, text)] of one municipality for the admin status table."""
+    cal = load_calendar(settings)
+    cache = core.load_json_or_empty(settings["sheets"]["cache_file"])
+    tables = ", ".join(table_title(cal, k) for k in sorted(cache.get("tables", {}))) or "–"
+    page = fmt_ts(state.get("page_checked_at"))
+    if state.get("page_fail_count"):
+        page += f" (zlyhania za sebou: {state['page_fail_count']})"
+    sheets = fmt_ts(state.get("sheets_checked_at"))
+    if state.get("sheets_failed_at"):
+        sheets += f" – posledný pokus zlyhal {fmt_ts(state['sheets_failed_at'])}"
+    return [("Posledná kontrola PDF", page), ("Posledné stiahnutie tabuliek", sheets),
+            ("Lokálne tabuľky", tables)]
+
+
 # ---------------------------------------------------------------- module ---
 
 class Module(core.Module):
@@ -690,206 +1094,132 @@ class Module(core.Module):
     force_words = ("page", "tables")
 
     def default_settings(self):
-        return {"enabled": True,
-                "page_check": {"url": PAGE_URL, "interval_hours": 24},
-                "sheets": {"enabled": True, "interval_days": 7}}
+        return {"enabled": True, "features": {k: o.default_settings() for k, o in OBCE.items()}}
+
+    def migrate(self, raw):
+        """Move the single-municipality config (Chorvátsky Grob) into features and allow it to its users."""
+        settings = (raw.get("modules") or {}).get(self.key)
+        if isinstance(settings, dict) and "features" not in settings:
+            grob = {k: settings.pop(k) for k in ("page_check", "sheets", "calendar_file") if k in settings}
+            settings.pop("collection_at", None)
+            settings["features"] = {DEFAULT_OBEC: grob}
+        for r in raw.get("recipients") or []:
+            sub = (r.get("subscriptions") or {}).get(self.key)
+            if isinstance(sub, dict) and "types" in sub:
+                r["subscriptions"][self.key] = {DEFAULT_OBEC: sub}
+                allowed = r.setdefault("allowed", {}).setdefault(self.key, [])
+                if DEFAULT_OBEC not in allowed:
+                    allowed.append(DEFAULT_OBEC)
 
     def resolve_settings(self, settings, data_dir):
-        settings.setdefault("page_check", {}).setdefault("url", PAGE_URL)
-        settings["calendar_file"] = core.resolve(
-            data_dir, settings.get("calendar_file") or os.path.join(HERE, "calendar_data.json"))
-        sc = settings.setdefault("sheets", {})
-        sc["cache_file"] = core.resolve(
-            data_dir, sc.get("cache_file") or os.path.join(data_dir, "odpad", "sheets_cache.json"))
+        feats = settings.setdefault("features", {})
+        for k, obec in OBCE.items():
+            fs = feats.setdefault(k, obec.default_settings())
+            fs["obec"] = k
+            fs.setdefault("enabled", True)
+            pc = fs.setdefault("page_check", {})
+            pc.setdefault("url", obec.page_url)
+            pc.setdefault("interval_hours", 24)
+            fs["calendar_file"] = core.resolve(
+                data_dir, fs.get("calendar_file") or os.path.join(HERE, obec.calendar_name))
+            sc = fs.setdefault("sheets", {})
+            sc["cache_file"] = core.resolve(
+                data_dir, sc.get("cache_file") or os.path.join(data_dir, "odpad", obec.cache_name))
+
+    def features(self, settings):
+        feats = settings.get("features") or {}
+        return [(k, o.title, (feats.get(k) or {}).get("enabled", True) is not False) for k, o in OBCE.items()]
 
     def subscription_errors(self, sub, settings, who):
-        cal = load_calendar(settings)
+        if not isinstance(sub, dict):
+            return [f"{who}: neplatný odber"]
         errors = []
-        types = set(cal["types"])
-        for t in sub.get("types", []):
-            if t not in types:
-                errors.append(f"{who}: neznámy typ '{t}' (povolené: {sorted(types)})")
-        z = sub.get("zko") or {}
-        if "zko" in sub.get("types", []) or z:
-            if z.get("area") not in cal["zko"]["areas"]:
-                errors.append(f"{who}: vyberte oblasť (zko.area: {sorted(cal['zko']['areas'])})")
-        if "zko" in sub.get("types", []) and z.get("frequency") not in cal["zko"]["frequencies"]:
-            errors.append(f"{who}: vyberte frekvenciu zmesového odpadu "
-                          f"(zko.frequency: {sorted(cal['zko']['frequencies'])})")
-        core.check_reminders(who, sub.get("reminders"), errors)
-        for t, rems in (sub.get("reminders_by_type") or {}).items():
-            if t not in types:
-                errors.append(f"{who}: reminders_by_type má neznámy typ '{t}'")
-            core.check_reminders(f"{who} ({t})", rems, errors)
-        try:
-            limit = collection_time(sub)
-        except (ValueError, TypeError):
-            errors.append(f"{who}: neplatný čas vývozu '{sub.get('collection_at')}' (tvar HH:MM)")
-        if not errors:
-            for rem in [*(sub.get("reminders") or []),
-                        *[x for rems in (sub.get("reminders_by_type") or {}).values() for x in rems]]:
-                if int(rem["days_before"]) <= 0 and dt.time.fromisoformat(rem.get("at", "18:00")) >= limit:
-                    errors.append(f"{who}: pripomienka v deň vývozu o {rem.get('at', '18:00')} nie je pred "
-                                  f"časom vývozu {limit.strftime('%H:%M')}. Zmeňte čas vývozu na neskorší "
-                                  f"alebo pripomienku na skorší čas.")
+        for k, fsub in sub.items():
+            if k not in OBCE:
+                errors.append(f"{who}: neznáma obec '{k}' (povolené: {sorted(OBCE)})")
+                continue
+            errors += feature_sub_errors(fsub, settings["features"][k], f"{who} {OBCE[k].title}")
         return errors
 
     # run
     def run(self, ctx):
-        cal = load_calendar(ctx.settings)
+        migrate_state(ctx.state)
         ok, notes = True, []
-        try:
-            notes.append(refresh_tables(ctx, cal, force="tables" in ctx.force))
-        except Exception as e:  # e.g. the admin mail failed: the next run tries again
-            ok = False
-            notes.append("table refresh error")
-            log.error("table refresh failed: %s", e)
-        schedule = load_schedule(ctx.settings)
-
-        sent_count = 0
-        send_errors = ctx.state.setdefault("send_errors", {})
-        for email, items in due_reminders(ctx, cal, schedule).items():
-            subject, body = reminder_message(items, ctx.today)
-            html = reminder_html(items, ctx.today, ctx.web_url)
-            try:
-                ctx.mailer.send(email, subject, body, html=html)
-                for i in items:
-                    ctx.state["sent"][i["key"]] = ctx.now.isoformat(timespec="seconds")
-                    send_errors.pop(i["key"], None)
-                sent_count += 1
-            except Exception as e:  # the next run tries again until the collection time
-                ok = False
-                log.error("reminder mail to %s failed: %s", email, e)
-                for i in items:
-                    send_errors[i["key"]] = (f"odoslanie zlyhalo {fmt_ts(ctx.now.isoformat())}: "
-                                             f"{type(e).__name__}: {e}")
-        notes.append(f"{sent_count} reminder mail(s)")
-        try:
-            missed = check_missed(ctx, cal, schedule)
-            if missed:
-                ok = False
-                notes.append(f"{missed} missed reminder(s)")
-        except Exception as e:  # the admin mail failed: the next run reports the same reminders
-            ok = False
-            notes.append("missed-reminder mail failed")
-            log.error("missed-reminder mail failed: %s", e)
-
-        if not check_page(ctx, force="page" in ctx.force):
-            ok = False
-            notes.append("page check failed")
-        try:
-            check_calendar_coverage(ctx, cal, schedule)
-        except Exception as e:
-            ok = False
-            notes.append("coverage mail failed")
-            log.error("coverage mail failed: %s", e)
-        try:
-            check_pdf_vs_tables(ctx, cal, schedule)
-        except Exception as e:
-            ok = False
-            notes.append("mismatch check failed")
-            log.error("mismatch check failed: %s", e)
-
-        cutoff = (ctx.today - dt.timedelta(days=60)).isoformat()
-        ctx.state["sent"] = {k: v for k, v in ctx.state.get("sent", {}).items()
-                             if k.split("|")[2] >= cutoff}
-        ctx.state["send_errors"] = {k: v for k, v in ctx.state.get("send_errors", {}).items()
-                                    if k.split("|")[2] >= cutoff}
+        for k in OBCE:
+            if ctx.settings["features"][k].get("enabled", True) is False:
+                continue
+            fctx = FeatureContext(ctx, k)
+            if not fctx.subscribers:
+                notes.append(f"{k}: no subscribers")
+                continue
+            f_ok, f_notes = run_feature(fctx)
+            ok = ok and f_ok
+            notes += [f"{k}: {n}" for n in f_notes]
         return ok, notes
 
-    def upcoming(self, cfg, sub, today, days):
+    def upcoming(self, cfg, sub, today, days, features=None):
         settings = cfg["modules"][self.key]
-        if not sub.get("types") or self.subscription_errors(sub, settings, "x"):
-            return []
-        cal = load_calendar(settings)
-        schedule = load_schedule(settings)
         rows = []
-        for wtype in sub["types"]:
-            for year in (today.year, today.year + 1):
-                for d, detail in schedule.items(sub, wtype, year):
-                    if today <= d <= today + dt.timedelta(days=days):
-                        rows.append((d, type_label(cal, sub, wtype, detail), schedule.source(year)))
+        for k, fsub in (sub or {}).items():
+            if k not in OBCE or (features is not None and k not in features):
+                continue
+            fs = settings["features"][k]
+            if fs.get("enabled", True) is False or not isinstance(fsub, dict):
+                continue
+            rows += feature_upcoming(fs, fsub, today, days)
         return sorted(rows)
 
     # web UI
     def summary(self, sub):
-        return "Odpad: " + ", ".join(sub.get("types", []))
+        parts = [f"{OBCE[k].title} ({', '.join(fsub.get('types', []))})"
+                 for k, fsub in (sub or {}).items() if k in OBCE and isinstance(fsub, dict)]
+        return "Odpad: " + "; ".join(parts)
 
-    def form_html(self, cfg, sub, prefix):
-        cal = load_calendar(cfg["modules"][self.key])
-        sub = sub or {"types": [], "reminders": [{"days_before": 1, "at": "18:00"}]}
-        z = sub.get("zko") or {}
-        types = "".join(checkbox(f"{prefix}type_{t}", label, t in sub.get("types", []))
-                        for t, label in cal["types"].items())
-        areas = [("", "– bez oblasti –")] + [(k, a["name"]) for k, a in cal["zko"]["areas"].items()]
-        freqs = [("", "–")] + list(cal["zko"]["frequencies"].items())
-        by_type = ""
-        if sub.get("reminders_by_type"):
-            by_type = ('<p class="muted">Tento odber má aj samostatné časy pre: '
-                       + esc(", ".join(sub["reminders_by_type"])) + " (upravuje sa v config.json).</p>")
-        return f"""
-<h3>Odber</h3><p class="muted">Bez zaškrtnutého druhu odpadu nemáte odber vývozu odpadu.</p>{types}
-<h3>Oblasť a zmesový odpad</h3>
-<label>Oblasť<br><select name="{prefix}zko_area">{options(areas, z.get("area", ""))}</select></label>
-<label>Frekvencia vývozu zmesového odpadu<br><select name="{prefix}zko_frequency">{options(freqs, z.get("frequency", ""))}</select></label>
-<p class="muted">Oblasť určuje aj tabuľku obce, z ktorej idú ostatné termíny.</p>
-<h3>Čas vývozu</h3>
-<label>Vývoz začína v deň vývozu o<br><input type="time" name="{prefix}collection_at" required value="{esc(sub.get("collection_at") or DEFAULT_COLLECTION_AT)}"></label>
-<p class="muted">Pripomienka, ktorá sa neodošle do tohto času (napríklad pre chybu servera), sa už nepošle.</p>
-<h3>Kedy poslať pripomienku</h3>{reminder_rows(prefix, sub.get("reminders"))}{by_type}"""
+    def _keys(self, features):
+        return [k for k in OBCE if features is None or k in features]
 
-    def form_parse(self, form, old_sub, cfg, prefix):
-        cal = load_calendar(cfg["modules"][self.key])
-        types = [t for t in cal["types"] if f"{prefix}type_{t}" in form]
-        if not types:
-            return None
-        sub = dict(old_sub or {})
-        sub["types"] = types
-        area, freq = form.get(f"{prefix}zko_area", ""), form.get(f"{prefix}zko_frequency", "")
-        if area:
-            sub["zko"] = {"area": area, "frequency": freq} if freq else {"area": area}
-        else:
-            sub.pop("zko", None)
-        sub["reminders"] = parse_reminders(form, prefix)
-        at = form.get(f"{prefix}collection_at", "").strip()
-        try:
-            sub["collection_at"] = dt.time.fromisoformat(at).strftime("%H:%M") if at else DEFAULT_COLLECTION_AT
-        except ValueError:
-            sub["collection_at"] = at  # subscription_errors reports the bad value
-        return sub
+    def form_html(self, cfg, sub, prefix, features=None):
+        settings = cfg["modules"][self.key]
+        keys = self._keys(features)
+        if not keys:
+            return '<p class="muted">Nemáte povolenú žiadnu obec. Požiadajte admina.</p>'
+        return "".join(
+            f'<fieldset><legend>Obec {esc(OBCE[k].title)}</legend>'
+            f'{feature_form_html(load_calendar(settings["features"][k]), (sub or {}).get(k), f"{prefix}{k}_")}'
+            f'</fieldset>' for k in keys)
+
+    def form_parse(self, form, old_sub, cfg, prefix, features=None):
+        settings = cfg["modules"][self.key]
+        keys = self._keys(features)
+        out = {k: v for k, v in (old_sub or {}).items() if k not in keys}  # features the user cannot edit
+        for k in keys:
+            fsub = feature_form_parse(load_calendar(settings["features"][k]), form,
+                                      (old_sub or {}).get(k), f"{prefix}{k}_")
+            if fsub is not None:
+                out[k] = fsub
+        return out or None
 
     def settings_html(self, settings, form, prefix):
-        pc, sh = settings.get("page_check", {}), settings.get("sheets", {})
-
-        def val(name, current):
-            return esc(form.get(prefix + name, current))
-
-        return f"""
-<label>Kontrola PDF každých (hodín)<br><input type="number" name="{prefix}pdf_interval_hours" min="1" max="168" value="{val("pdf_interval_hours", pc.get("interval_hours", 24))}"></label>
-{checkbox(prefix + "sheets_enabled", "Čítať tabuľky Google Sheets", sh.get("enabled", True))}
-<label>Stiahnuť tabuľky každých (dní)<br><input type="number" name="{prefix}sheets_interval_days" min="1" max="60" value="{val("sheets_interval_days", sh.get("interval_days", 7))}"></label>"""
+        feats = settings.get("features") or {}
+        return "".join(
+            f'<fieldset><legend>Obec {esc(o.title)}</legend>'
+            f'{feature_settings_html(feats.get(k) or o.default_settings(), form, f"{prefix}{k}_")}</fieldset>'
+            for k, o in OBCE.items())
 
     def settings_parse(self, form, settings, prefix, errors):
-        n = len(errors)
-        pdf_h = number_field(form, prefix + "pdf_interval_hours", 1, 168, "Kontrola PDF", errors)
-        sheet_d = number_field(form, prefix + "sheets_interval_days", 1, 60, "Tabuľky", errors)
-        if len(errors) > n:
-            return
         settings.pop("collection_at", None)  # the collection time lives in each subscription
-        settings.setdefault("page_check", {})["interval_hours"] = pdf_h
-        settings.setdefault("sheets", {}).update({"enabled": prefix + "sheets_enabled" in form,
-                                                  "interval_days": sheet_d})
+        feats = settings.setdefault("features", {})
+        for k, o in OBCE.items():
+            feature_settings_parse(form, feats.setdefault(k, o.default_settings()), f"{prefix}{k}_",
+                                   o.title, errors)
 
     def status_rows(self, cfg, state):
         settings = cfg["modules"][self.key]
-        cal = load_calendar(settings)
-        cache = core.load_json_or_empty(settings["sheets"]["cache_file"])
-        tables = ", ".join(table_title(cal, k) for k in sorted(cache.get("tables", {}))) or "–"
-        page = fmt_ts(state.get("page_checked_at"))
-        if state.get("page_fail_count"):
-            page += f" (zlyhania za sebou: {state['page_fail_count']})"
-        sheets = fmt_ts(state.get("sheets_checked_at"))
-        if state.get("sheets_failed_at"):
-            sheets += f" – posledný pokus zlyhal {fmt_ts(state['sheets_failed_at'])}"
-        return [("Posledná kontrola PDF", page), ("Posledné stiahnutie tabuliek", sheets),
-                ("Lokálne tabuľky", tables)]
+        fstates = state.get("features")
+        if fstates is None:  # state of the single-municipality version, before the first run
+            fstates = {DEFAULT_OBEC: state}
+        rows = []
+        for k, o in OBCE.items():
+            rows += [(f"{o.title}: {label}", text)
+                     for label, text in feature_status_rows(settings["features"][k], fstates.get(k, {}))]
+        return rows

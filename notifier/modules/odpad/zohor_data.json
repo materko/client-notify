@@ -1,0 +1,103 @@
+{
+  "_comment": [
+    "Zohor: the app reads the HTML tables on the web page first. This file is the fallback.",
+    "Dates come from the tables and PDF plans 'Rozpis zvozu pre I./II. polrok 2026' on https://www.obeczohor.sk/18908/komunalny-odpad.",
+    "The table row 07.04.25 is a typo for 07.04.26 (Tuesday after Easter Monday).",
+    "ZKO 1x mesačne (M1) dates are also in 2x mesačne (M2).",
+    "From 2027 Zohor weighs the ZKO bins; the 2027 plan is not published yet."
+  ],
+  "source_url": "https://www.obeczohor.sk/18908/komunalny-odpad",
+  "types": {
+    "zko": "Zmesový komunálny odpad",
+    "plast": "Plasty",
+    "papier": "Papier"
+  },
+  "short_names": {
+    "zko": "Zmesový odpad",
+    "plast": "Plast",
+    "papier": "Papier"
+  },
+  "zko": {
+    "areas": {
+      "zohor": {
+        "name": "Zohor"
+      }
+    },
+    "frequencies": {
+      "M1": "1× mesačne",
+      "M2": "2× mesačne"
+    }
+  },
+  "years": {
+    "2026": {
+      "source_pdf": "https://data.moderneobce.sk/data/uploads/obeczohor.sk/KO_a_SZ_2026_-_do_tla%C4%8De_2.pdf, https://data.moderneobce.sk/data/uploads/obeczohor.sk/KO_a_SZ_2026_-_do_tla%C4%8De_3.pdf",
+      "zko_dates": {
+        "M1": [
+          "2026-01-12",
+          "2026-02-09",
+          "2026-03-09",
+          "2026-04-07",
+          "2026-05-04",
+          "2026-06-01",
+          "2026-07-27",
+          "2026-08-24",
+          "2026-09-21",
+          "2026-10-19",
+          "2026-11-16",
+          "2026-12-14"
+        ],
+        "M2": [
+          "2026-01-12",
+          "2026-01-26",
+          "2026-02-09",
+          "2026-02-23",
+          "2026-03-09",
+          "2026-03-23",
+          "2026-04-07",
+          "2026-04-20",
+          "2026-05-04",
+          "2026-05-18",
+          "2026-06-01",
+          "2026-06-15",
+          "2026-07-13",
+          "2026-07-27",
+          "2026-08-10",
+          "2026-08-24",
+          "2026-09-07",
+          "2026-09-21",
+          "2026-10-05",
+          "2026-10-19",
+          "2026-11-02",
+          "2026-11-16",
+          "2026-11-30",
+          "2026-12-14",
+          "2026-12-28"
+        ]
+      },
+      "dates": {
+        "plast": [
+          "2026-01-02",
+          "2026-02-12",
+          "2026-03-12",
+          "2026-04-10",
+          "2026-05-07",
+          "2026-06-11",
+          "2026-07-02",
+          "2026-08-12",
+          "2026-09-03",
+          "2026-10-08",
+          "2026-11-05",
+          "2026-12-10"
+        ],
+        "papier": [
+          "2026-02-05",
+          "2026-04-02",
+          "2026-06-04",
+          "2026-08-04",
+          "2026-10-01",
+          "2026-12-03"
+        ]
+      }
+    }
+  }
+}

@@ -101,7 +101,8 @@ class ReadWriteConfigTests(WebTestCase):
 
     def test_resolved_fills_module_settings(self):
         cfg = self.web.resolved(self.web.read_raw())
-        self.assertTrue(os.path.isabs(cfg["modules"]["odpad"]["calendar_file"]))
+        self.assertTrue(os.path.isabs(
+            cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]["calendar_file"]))
 
     def test_find_by_id_and_username(self):
         raw = {"recipients": [{"id": "x1", "username": "jan", "email": "jan@example.com"}]}
@@ -205,8 +206,9 @@ class PageAndFormHtmlTests(WebTestCase):
 
     def test_upcoming_shows_none_message_when_nothing_scheduled(self):
         raw = self.web.read_raw()
-        r = {"email": "a@b.cd", "subscriptions": {"odpad": {
-            "types": ["papier_1100l"], "reminders": [{"days_before": 1, "at": "18:00"}]}}}
+        r = {"email": "a@b.cd", "subscriptions": {"odpad": {"chorvatsky_grob": {
+            "types": ["papier_1100l"], "reminders": [{"days_before": 1, "at": "18:00"}]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}
         html = self.web.upcoming(raw, r, days=1)
         self.assertIn("Žiadne termíny", html)
 
@@ -216,12 +218,14 @@ class PageAndFormHtmlTests(WebTestCase):
 class RecipientFromFormTests(WebTestCase):
     def test_parses_contact_fields_and_subscription(self):
         cfg = self.web.resolved(self.web.read_raw())
+        old = {"allowed": {"odpad": ["chorvatsky_grob"]}}
         form = {"email": "a@b.cd", "name": "Ann", "enabled": "on",
-                "m_odpad_type_bio": "on", "m_odpad_collection_at": "05:00"}
-        r = self.web.recipient_from_form(form, {}, cfg, admin_view=False)
+                "m_odpad_chorvatsky_grob_type_bio": "on",
+                "m_odpad_chorvatsky_grob_collection_at": "05:00"}
+        r = self.web.recipient_from_form(form, old, cfg, admin_view=False)
         self.assertEqual(r["email"], "a@b.cd")
         self.assertTrue(r["enabled"])
-        self.assertEqual(r["subscriptions"]["odpad"]["types"], ["bio"])
+        self.assertEqual(r["subscriptions"]["odpad"]["chorvatsky_grob"]["types"], ["bio"])
 
     def test_admin_view_parses_username(self):
         cfg = self.web.resolved(self.web.read_raw())
@@ -235,7 +239,8 @@ class RecipientFromFormTests(WebTestCase):
 
     def test_unchecked_module_removes_subscription(self):
         cfg = self.web.resolved(self.web.read_raw())
-        old = {"subscriptions": {"odpad": {"types": ["bio"]}}}
+        old = {"subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"]}}},
+               "allowed": {"odpad": ["chorvatsky_grob"]}}
         r = self.web.recipient_from_form({"email": "a@b.cd"}, old, cfg, admin_view=False)
         self.assertEqual(r["subscriptions"], {})
 
@@ -438,12 +443,15 @@ class AdminSettingsTests(WebTestCase):
             "admin_email": "admin@example.com", "smtp_host": "smtp.example.com", "smtp_port": "587",
             "smtp_security": "starttls", "smtp_username": "", "smtp_password": "secret",
             "smtp_from": "U <u@example.com>", "m_odpad_enabled": "on",
-            "m_odpad_pdf_interval_hours": "12", "m_odpad_sheets_enabled": "on",
-            "m_odpad_sheets_interval_days": "5"})
+            "m_odpad_chorvatsky_grob_pdf_interval_hours": "12",
+            "m_odpad_chorvatsky_grob_sheets_enabled": "on",
+            "m_odpad_chorvatsky_grob_sheets_interval_days": "5",
+            "m_odpad_zohor_pdf_interval_hours": "24", "m_odpad_zohor_sheets_enabled": "on",
+            "m_odpad_zohor_sheets_interval_days": "7"})
         self.assertEqual(status, "303 See Other")
         raw = self.read_raw_config()
         self.assertEqual(raw["admin_email"], "admin@example.com")
-        self.assertEqual(raw["modules"]["odpad"]["sheets"]["interval_days"], 5)
+        self.assertEqual(raw["modules"]["odpad"]["features"]["chorvatsky_grob"]["sheets"]["interval_days"], 5)
         pw_path = os.path.join(self.tmp.name, "smtp_password")
         self.assertTrue(os.path.exists(pw_path))
 
@@ -465,7 +473,9 @@ class AdminSettingsTests(WebTestCase):
     def test_save_settings_stores_web_url(self):
         status, _, _ = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
             "admin_email": "admin@example.com", "smtp_port": "587", "smtp_security": "starttls",
-            "m_odpad_pdf_interval_hours": "5", "m_odpad_sheets_interval_days": "5",
+            "m_odpad_chorvatsky_grob_pdf_interval_hours": "5",
+            "m_odpad_chorvatsky_grob_sheets_interval_days": "5",
+            "m_odpad_zohor_pdf_interval_hours": "5", "m_odpad_zohor_sheets_interval_days": "5",
             "web_url": " https://cn.example.com/ "})
         self.assertEqual(status, "303 See Other")
         self.assertEqual(self.read_raw_config()["web_url"], "https://cn.example.com/")
@@ -487,7 +497,9 @@ class AdminSettingsTests(WebTestCase):
             f.write("old")
         status, _, _ = self.call("POST", "/admin/settings", user="morky", groups="admins", form={
             "admin_email": "admin@example.com", "smtp_port": "587", "smtp_security": "starttls",
-            "m_odpad_pdf_interval_hours": "5", "m_odpad_sheets_interval_days": "5",
+            "m_odpad_chorvatsky_grob_pdf_interval_hours": "5",
+            "m_odpad_chorvatsky_grob_sheets_interval_days": "5",
+            "m_odpad_zohor_pdf_interval_hours": "5", "m_odpad_zohor_sheets_interval_days": "5",
             "smtp_password_clear": "on"})
         self.assertEqual(status, "303 See Other")
         self.assertFalse(os.path.exists(pw_path))
@@ -496,7 +508,9 @@ class AdminSettingsTests(WebTestCase):
         self.write_raw_config({"late_limit_hours": 12, "recipients": []})
         self.call("POST", "/admin/settings", user="morky", groups="admins", form={
             "admin_email": "admin@example.com", "smtp_port": "587", "smtp_security": "starttls",
-            "m_odpad_pdf_interval_hours": "5", "m_odpad_sheets_interval_days": "5"})
+            "m_odpad_chorvatsky_grob_pdf_interval_hours": "5",
+            "m_odpad_chorvatsky_grob_sheets_interval_days": "5",
+            "m_odpad_zohor_pdf_interval_hours": "5", "m_odpad_zohor_sheets_interval_days": "5"})
         self.assertNotIn("late_limit_hours", self.read_raw_config())
 
     def test_admin_test_mail_requires_admin_email(self):
@@ -518,6 +532,50 @@ class AdminSettingsTests(WebTestCase):
         self.send_mock.side_effect = OSError("down")
         status, _, _ = self.call("POST", "/admin/test-mail", user="morky", groups="admins")
         self.assertEqual(status, "502 Bad Gateway")
+
+
+# --------------------------------------------------------- odpad permissions
+
+class AdminPermissionsTests(WebTestCase):
+    """Covers the per-feature permission model: recipients[].allowed.<module>."""
+
+    def test_non_admin_without_permission_sees_no_odpad_form(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "eva", "HTTP_REMOTE_GROUPS": ""})
+        raw = self.web.read_raw()
+        html = self.web.recipient_form(ident, raw, {"id": "x", "email": "a@b.cd"}, admin_view=False)
+        self.assertNotIn("Vývoz odpadu", html)
+        self.assertIn("Admin vám zatiaľ nepovolil žiadne upozornenia.", html)
+
+    def test_admin_view_save_sets_allowed_from_checkboxes(self):
+        self.write_raw_config({"recipients": [
+            {"id": "jan1", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
+        status, _, _ = self.call("POST", "/save", user="morky", groups="admins", form={
+            "id": "jan1", "admin_view": "1", "username": "jan", "email": "jan@example.com",
+            "enabled": "on", "allow_odpad_chorvatsky_grob": "on"})
+        self.assertEqual(status, "303 See Other")
+        raw = self.read_raw_config()
+        self.assertEqual(raw["recipients"][0]["allowed"]["odpad"], ["chorvatsky_grob"])
+
+    def test_admin_view_save_rejects_subscription_of_a_not_allowed_obec(self):
+        self.write_raw_config({"recipients": [
+            {"id": "jan1", "username": "jan", "email": "jan@example.com", "subscriptions": {},
+             "allowed": {"odpad": []}}]})
+        status, _, body = self.call("POST", "/save", user="morky", groups="admins", form={
+            "id": "jan1", "admin_view": "1", "username": "jan", "email": "jan@example.com",
+            "enabled": "on", "m_odpad_chorvatsky_grob_type_bio": "on",
+            "m_odpad_chorvatsky_grob_collection_at": "05:00"})
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("nie je povolený", body)
+
+    def test_admin_own_save_adds_subscribed_obec_to_allowed(self):
+        status, _, _ = self.call("POST", "/save", user="morky", groups="admins", form={
+            "email": "morky@example.com", "enabled": "on",
+            "m_odpad_chorvatsky_grob_type_bio": "on", "m_odpad_chorvatsky_grob_collection_at": "05:00",
+            "m_odpad_chorvatsky_grob_rem_days_0": "1", "m_odpad_chorvatsky_grob_rem_at_0": "18:00"})
+        self.assertEqual(status, "303 See Other")
+        raw = self.read_raw_config()
+        r = next(x for x in raw["recipients"] if x["email"] == "morky@example.com")
+        self.assertEqual(r["allowed"]["odpad"], ["chorvatsky_grob"])
 
 
 # ------------------------------------------------------------------------ app

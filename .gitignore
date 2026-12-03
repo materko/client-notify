@@ -6,3 +6,5 @@ state.json
 sheets_cache.json
 smtp_password
 web_secret
+.coverage
+htmlcov/

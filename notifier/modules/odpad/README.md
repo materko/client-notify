@@ -1,34 +1,43 @@
 # Modul odpad
 
-- Modul posiela pripomienky vývozu odpadu v obci Chorvátsky Grob.
-- Zdrojom je [odpadový kalendár obce](https://www.chorvatskygrob.sk/21931/odpadovy-kalendar): 2 PDF a 2 tabuľky Google Sheets.
-- `calendar_data.json` obsahuje záložné termíny z PDF kalendárov 2026 a 2027.
+- Modul posiela pripomienky vývozu odpadu.
+- Každá obec je samostatná funkcionalita s vlastnými nastaveniami, stavom a odberom.
+- Admin povolí obec používateľovi v jeho detaile (Web UI → Používatelia → Povolenia).
+
+| Obec | Kľúč | Zdroj | Záložné termíny |
+|---|---|---|---|
+| Chorvátsky Grob | `chorvatsky_grob` | [Odpadový kalendár obce](https://www.chorvatskygrob.sk/21931/odpadovy-kalendar): 2 PDF a 2 tabuľky Google Sheets | `calendar_data.json` (PDF 2026 a 2027) |
+| Zohor | `zohor` | [Komunálny odpad](https://www.obeczohor.sk/18908/komunalny-odpad): HTML tabuľka na stránke a PDF rozpis | `zohor_data.json` (tabuľka 2026) |
 
 ## Zdroje termínov
 
 1. Tabuľka obce na daný rok a oblasť, ak ju modul aspoň raz stiahol.
-2. `calendar_data.json`, ak tabuľka na daný rok neexistuje.
+2. Záložný súbor obce (`calendar_data.json`, `zohor_data.json`), ak tabuľka na daný rok neexistuje.
 
-- Modul sťahuje tabuľky každých N dní (Web UI → Nastavenia, predvolene 7).
-- Keď sťahovanie zlyhá, modul používa lokálnu kópiu `data/odpad/sheets_cache.json` a skúsi to znova o 24 hodín.
+- Modul sťahuje tabuľky každých N dní (Web UI → Nastavenia → obec, predvolene 7).
+- Keď sťahovanie zlyhá, modul používa lokálnu kópiu a skúsi to znova o 24 hodín.
+- Lokálna kópia je `data/odpad/sheets_cache.json` (Chorvátsky Grob) a `data/odpad/zohor/tables_cache.json` (Zohor).
 - Pri prvom zlyhaní a po oprave dostane admin e-mail.
 - Keď obec zmení tabuľku, admin dostane e-mail so zoznamom zmenených dátumov.
-- Modul kontroluje PDF každých N hodín (Web UI → Nastavenia, predvolene 24).
-- Keď obec zmení PDF, e-mail dostane admin aj všetci odberatelia modulu.
+- Modul kontroluje PDF každých N hodín (Web UI → Nastavenia → obec, predvolene 24).
+- Pri Zohore modul sleduje iba PDF rozpisu vývozu.
+- Keď obec zmení PDF, e-mail dostane admin aj odberatelia tejto obce.
 - Keď pre rok o 30 dní nie sú údaje pre niektorý odber, admin dostane e-mail.
-- Každý beh porovná termíny ZKO, BIO, KU, PKV a PAP v tabuľke s `calendar_data.json`.
-- Keď sa termíny líšia, admin dostane jeden e-mail `Odpad: tabuľka a PDF sa nezhodujú` so zoznamom dátumov.
+- Každý beh porovná termíny v tabuľke so záložným súborom obce.
+- Keď sa termíny líšia, admin dostane jeden e-mail `Odpad <obec>: tabuľka a PDF sa nezhodujú` so zoznamom dátumov.
 - Nový e-mail príde iba vtedy, keď sa zoznam rozdielov zmení.
-- Každý používateľ má v odbere čas vývozu (`collection_at`, predvolene 05:00 v deň vývozu).
+- Admin e-maily majú v predmete názov obce, napríklad `Odpad Zohor: ...`.
+- Obec bez povolených odberateľov beh preskočí.
+- Každý používateľ má v odbere obce čas vývozu (`collection_at`, predvolene 05:00 v deň vývozu).
 - Pripomienka ide pri každom behu po svojom čase, kým nepríde čas vývozu, napríklad aj po zlyhaní SMTP.
 - Od času vývozu sa pripomienka nepošle. Admin dostane e-mail so zoznamom zmeškaných pripomienok, príjemcom a chybou.
 - Formulár neuloží pripomienku v deň vývozu s časom od času vývozu a povie, ktorý čas treba zmeniť.
 - Pripomienka ide ako HTML e-mail s textovou verziou (`multipart/alternative`).
-- HTML verzia má kartu pre každý druh odpadu s farbou nádoby, pokyn s časom vývozu a odkaz na kalendár obce.
+- HTML verzia má kartu pre každý druh odpadu s farbou nádoby, pokyn s časom vývozu a odkaz na stránku obce.
 - Pätička odkazuje na nastavenia odberu, keď admin vyplní `web_url`.
-- `--force odpad.tables` stiahne tabuľky hneď, `--force odpad.page` skontroluje PDF hneď.
+- `--force odpad.tables` stiahne tabuľky hneď, `--force odpad.page` skontroluje PDF hneď (všetky obce).
 
-## Druhy odpadu
+## Druhy odpadu – Chorvátsky Grob
 
 | Kľúč | Kód obce | Obsah | Zdroj |
 |---|---|---|---|
@@ -45,22 +54,41 @@
 - Oblasť určuje aj tabuľku, z ktorej idú ostatné termíny.
 - `seko` pripomína iba odchýlky od bežných hodín (Po–Pi 7–17, So 9–13, Ne zatvorené).
 
+## Druhy odpadu – Zohor
+
+| Kľúč | Stĺpec tabuľky | Obsah |
+|---|---|---|
+| `zko` | Interval zvozu 1 x mesačne (`M1`), 2 x mesačne (`M2`) | Zmesový komunálny odpad |
+| `plast` | Plasty | Plasty |
+| `papier` | Papier | Papier |
+
+- Zohor má jednu oblasť. Formulár ju nezobrazuje.
+- Riadok tabuľky s iným rokom, ako má väčšina tabuľky, modul opraví na rok tabuľky a zapíše varovanie do logu.
+
 ## Odber v config.json
 
 ```json
+"allowed": {"odpad": ["chorvatsky_grob", "zohor"]},
 "subscriptions": {
   "odpad": {
-    "types": ["zko", "plast", "akcie"],
-    "zko": {"area": "chgrob", "frequency": "F26"},
-    "reminders": [{"days_before": 1, "at": "18:00"}],
-    "collection_at": "05:00",
-    "reminders_by_type": {"akcie": [{"days_before": 3, "at": "18:00"}]}
+    "chorvatsky_grob": {
+      "types": ["zko", "plast", "akcie"],
+      "zko": {"area": "chgrob", "frequency": "F26"},
+      "reminders": [{"days_before": 1, "at": "18:00"}],
+      "collection_at": "05:00",
+      "reminders_by_type": {"akcie": [{"days_before": 3, "at": "18:00"}]}
+    },
+    "zohor": {
+      "types": ["zko", "plast"],
+      "zko": {"area": "zohor", "frequency": "M2"},
+      "reminders": [{"days_before": 1, "at": "19:00"}]
+    }
   }
 }
 ```
 
 ## Zmena PDF
 
-1. Modul pošle e-mail `[client-notify] Odpad: zmena odpadového kalendára`.
-2. Prepíšte termíny do `calendar_data.json` podľa farieb v PDF.
+1. Modul pošle e-mail `[client-notify] Odpad <obec>: zmena odpadového kalendára`.
+2. Prepíšte termíny do záložného súboru obce podľa PDF.
 3. Zostavte image znova: `docker compose build`.

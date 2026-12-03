@@ -1,9 +1,12 @@
 """Unit tests for notifier/modules/odpad/__init__.py (the odpad module).
 
-- Uses a small calendar fixture (tests/fixtures/calendar_data_min.json) instead of the
-  real calendar_data.json, so the tests do not depend on real-world holiday dates.
+- The module has two municipalities (features): chorvatsky_grob and zohor (see odpad.OBCE).
+- Uses a small calendar fixture per municipality (tests/fixtures/calendar_data_min.json and
+  tests/fixtures/calendar_data_zohor_min.json) instead of the real calendar files, so the
+  tests do not depend on real-world holiday dates.
 - Uses two Google Sheets CSV fixtures (tests/fixtures/sheet_chgrob_2026_v1/v2.csv) that
-  parse_sheet() accepts, built in the municipality's table format.
+  parse_sheet() accepts, and one Zohor HTML page fixture (tests/fixtures/zohor_page.html)
+  that zohor_rows()/zohor_tables_csv() accept, built in each municipality's table format.
 - No network call and no real SMTP happen: core.http_get and the mailer are mocked.
 """
 
@@ -20,10 +23,11 @@ from tests._helpers import CALENDAR_FILE, FIXTURES, read_fixture
 
 TZ = ZoneInfo("Europe/Bratislava")
 MIN_CAL_FILE = os.path.join(FIXTURES, "calendar_data_min.json")
+ZOHOR_MIN_CAL_FILE = os.path.join(FIXTURES, "calendar_data_zohor_min.json")
 
 
-def make_cfg(tmpdir, sheets_enabled=True, calendar_file=MIN_CAL_FILE):
-    """Build a resolved config with one odpad subscriber, using the minimal calendar."""
+def make_cfg(tmpdir, sheets_enabled=True, calendar_file=MIN_CAL_FILE, zohor_calendar_file=ZOHOR_MIN_CAL_FILE):
+    """Build a resolved config with both odpad features, using the minimal calendars, no subscribers."""
     raw = {
         "timezone": "Europe/Bratislava",
         "admin_email": "admin@example.com",
@@ -31,18 +35,31 @@ def make_cfg(tmpdir, sheets_enabled=True, calendar_file=MIN_CAL_FILE):
         "kuma": {"push_url": ""},
         "modules": {"odpad": {
             "enabled": True,
-            "calendar_file": calendar_file,
-            "page_check": {"url": "https://example.invalid/kalendar", "interval_hours": 24},
-            "sheets": {"enabled": sheets_enabled, "interval_days": 7},
+            "features": {
+                "chorvatsky_grob": {
+                    "enabled": True,
+                    "calendar_file": calendar_file,
+                    "page_check": {"url": "https://example.invalid/kalendar", "interval_hours": 24},
+                    "sheets": {"enabled": sheets_enabled, "interval_days": 7},
+                },
+                "zohor": {
+                    "enabled": True,
+                    "calendar_file": zohor_calendar_file,
+                    "page_check": {"url": "https://example.invalid/zohor", "interval_hours": 24},
+                    "sheets": {"enabled": sheets_enabled, "interval_days": 7},
+                },
+            },
         }},
         "recipients": [],
     }
     return core.resolve_config(raw, tmpdir)
 
 
-def add_recipient(cfg, email, sub, enabled=True, rid=None, name=""):
-    cfg["recipients"].append({"id": rid or email, "email": email, "name": name,
-                              "enabled": enabled, "subscriptions": {"odpad": sub}})
+def add_recipient(cfg, email, sub, obec="chorvatsky_grob", enabled=True, rid=None, name=""):
+    """Add a recipient subscribed to one feature (obec) of odpad, allowed to use that obec."""
+    cfg["recipients"].append({"id": rid or email, "email": email, "name": name, "enabled": enabled,
+                              "subscriptions": {"odpad": {obec: sub}},
+                              "allowed": {"odpad": [obec]}})
 
 
 def fake_http_get(pdf_bytes=b"pdf-bytes-v1"):
@@ -68,8 +85,13 @@ class FakeMailer:
         self.html.append(html)
 
 
-def make_ctx(cfg, state, now, mailer, force=(), dry_run=False):
+def make_base_ctx(cfg, state, now, mailer, force=(), dry_run=False):
     return core.RunContext(cfg, "odpad", state, mailer, now, set(force), dry_run)
+
+
+def make_ctx(cfg, state, now, mailer, obec="chorvatsky_grob", force=(), dry_run=False):
+    """Return a FeatureContext for one municipality, for the tests of feature-level functions."""
+    return odpad.FeatureContext(make_base_ctx(cfg, state, now, mailer, force, dry_run), obec)
 
 
 # -------------------------------------------------------------------- tables
@@ -90,6 +112,12 @@ class LoadCalendarTests(unittest.TestCase):
     def test_real_calendar_file_loads(self):
         cal = odpad.load_calendar({"calendar_file": CALENDAR_FILE})
         self.assertIn("zko", cal)
+        self.assertIn("2026", cal["years"])
+
+    def test_real_zohor_calendar_file_loads(self):
+        zohor_file = os.path.join(os.path.dirname(CALENDAR_FILE), "zohor_data.json")
+        cal = odpad.load_calendar({"calendar_file": zohor_file})
+        self.assertIn("zohor", cal["zko"]["areas"])
         self.assertIn("2026", cal["years"])
 
 
@@ -185,6 +213,128 @@ class DownloadTablesTests(unittest.TestCase):
                 odpad.download_tables("https://example.invalid/kalendar", {})
 
 
+# ------------------------------------------------------------------- Zohor
+
+class TableParserTests(unittest.TestCase):
+    def test_collects_rows_of_every_table(self):
+        p = odpad.TableParser()
+        p.feed(read_fixture("zohor_page.html"))
+        self.assertEqual(len(p.tables), 2)
+        self.assertEqual(p.tables[0][0][0], "DÁTUM")
+        self.assertEqual(p.tables[0][1][0], "12.01.2026")
+        self.assertEqual(p.tables[1][0], ["Legenda"])
+
+    def test_collapses_internal_whitespace_in_cells(self):
+        p = odpad.TableParser()
+        p.feed("<table><tr><td>  a \n b  </td></tr></table>")
+        self.assertEqual(p.tables, [[["a b"]]])
+
+
+class ZohorRowsTests(unittest.TestCase):
+    def setUp(self):
+        p = odpad.TableParser()
+        p.feed(read_fixture("zohor_page.html"))
+        self.tables = p.tables
+
+    def test_first_table_parses_dates_and_codes(self):
+        rows = odpad.zohor_rows(self.tables[0])
+        self.assertEqual(rows, [
+            (12, 1, 2026, ["M1", "M2"]),
+            (26, 1, 2026, ["M2"]),
+            (7, 4, 2025, ["PKV"]),  # the typo year, not yet corrected at this level
+            (2, 2, 2026, ["PAP"]),
+        ])
+
+    def test_table_without_dátum_header_is_ignored(self):
+        self.assertEqual(odpad.zohor_rows(self.tables[1]), [])
+
+    def test_table_without_pkv_column_is_ignored(self):
+        table = [["DÁTUM", "Deň"], ["01.01.2026", "Štvrtok"]]
+        self.assertEqual(odpad.zohor_rows(table), [])
+
+
+class ZohorTablesCsvTests(unittest.TestCase):
+    def test_wrong_year_row_is_corrected_and_second_table_ignored(self):
+        by_year = odpad.zohor_tables_csv(read_fixture("zohor_page.html"))
+        self.assertEqual(set(by_year), {2026})
+        csv_text = by_year[2026]
+        self.assertIn("2026-04-07,PKV", csv_text)  # corrected from 07.04.25
+        self.assertIn("2026-01-12,M1 M2", csv_text)
+        self.assertIn("2026-01-26,M2", csv_text)
+        self.assertIn("2026-02-02,PAP", csv_text)
+
+    def test_no_tables_gives_empty_dict(self):
+        self.assertEqual(odpad.zohor_tables_csv("<html><body>no tables here</body></html>"), {})
+
+
+class ParseZohorTests(unittest.TestCase):
+    def test_parses_normalised_csv(self):
+        cal = core.load_json(ZOHOR_MIN_CAL_FILE)
+        csv_text = "2026-01-12,M1 M2\n2026-01-26,M2\n2026-04-07,PKV\n2026-02-02,PAP\n"
+        p = odpad.parse_zohor(csv_text, cal)
+        self.assertEqual(p["year"], 2026)
+        self.assertEqual(p["area"], "zohor")
+        self.assertEqual(p["codes"]["M1"], [dt.date(2026, 1, 12)])
+        self.assertEqual(p["codes"]["M2"], [dt.date(2026, 1, 12), dt.date(2026, 1, 26)])
+        self.assertEqual(p["events"], [])
+        self.assertEqual(p["seko"], {})
+
+    def test_raises_on_empty_csv(self):
+        cal = core.load_json(ZOHOR_MIN_CAL_FILE)
+        with self.assertRaises(ValueError):
+            odpad.parse_zohor("", cal)
+
+
+class DownloadZohorTablesTests(unittest.TestCase):
+    def test_downloads_and_parses_page(self):
+        cal = core.load_json(ZOHOR_MIN_CAL_FILE)
+        html_text = read_fixture("zohor_page.html")
+        with mock.patch("notifier.modules.odpad.core.http_get", return_value=html_text.encode("utf-8")):
+            tables = odpad.download_zohor_tables("https://example.invalid/zohor", cal)
+        self.assertEqual(list(tables), ["2026|zohor"])
+        self.assertIn("2026-04-07,PKV", tables["2026|zohor"]["csv"])
+
+    def test_raises_without_any_table(self):
+        cal = {"zko": {"areas": {"zohor": {}}}}
+        with mock.patch("notifier.modules.odpad.core.http_get", return_value=b"<html></html>"):
+            with self.assertRaises(RuntimeError):
+                odpad.download_zohor_tables("https://example.invalid/zohor", cal)
+
+
+# -------------------------------------------------------------------- obce
+
+class ObecTests(unittest.TestCase):
+    def test_obce_has_both_municipalities(self):
+        self.assertEqual(set(odpad.OBCE), {"chorvatsky_grob", "zohor"})
+        self.assertEqual(odpad.DEFAULT_OBEC, "chorvatsky_grob")
+
+    def test_obec_of_defaults_to_chorvatsky_grob(self):
+        self.assertIs(odpad.obec_of({}), odpad.OBCE["chorvatsky_grob"])
+
+    def test_obec_of_reads_obec_key(self):
+        self.assertIs(odpad.obec_of({"obec": "zohor"}), odpad.OBCE["zohor"])
+
+    def test_default_settings_shape(self):
+        s = odpad.OBCE["zohor"].default_settings()
+        self.assertTrue(s["enabled"])
+        self.assertEqual(s["page_check"]["url"], odpad.ZOHOR_URL)
+        self.assertTrue(s["sheets"]["enabled"])
+
+    def test_only_zohor_has_a_pdf_pattern(self):
+        self.assertIsNone(odpad.OBCE["chorvatsky_grob"].pdf_pattern)
+        self.assertIsNotNone(odpad.OBCE["zohor"].pdf_pattern)
+
+
+class PageUrlOfTests(unittest.TestCase):
+    def test_uses_page_check_url_when_set(self):
+        settings = {"page_check": {"url": "https://x.invalid/a"}}
+        self.assertEqual(odpad.page_url_of(settings), "https://x.invalid/a")
+
+    def test_falls_back_to_obec_default(self):
+        self.assertEqual(odpad.page_url_of({"obec": "zohor"}), odpad.ZOHOR_URL)
+        self.assertEqual(odpad.page_url_of({}), odpad.PAGE_URL)
+
+
 class TableTitleAndChangesTests(unittest.TestCase):
     def setUp(self):
         self.cal = core.load_json(MIN_CAL_FILE)
@@ -210,6 +360,13 @@ class TableTitleAndChangesTests(unittest.TestCase):
     def test_table_changes_no_diff(self):
         v1 = read_fixture("sheet_chgrob_2026_v1.csv")
         self.assertEqual(odpad.table_changes(self.cal, "2026|chgrob", v1, v1), [])
+
+    def test_table_changes_uses_the_given_parse_function(self):
+        zcal = core.load_json(ZOHOR_MIN_CAL_FILE)
+        old_csv = "2026-01-12,M1 M2\n"
+        new_csv = "2026-01-12,M1 M2\n2026-01-26,M2\n"
+        lines = odpad.table_changes(zcal, "2026|zohor", old_csv, new_csv, odpad.parse_zohor)
+        self.assertIn("M2: 2026-01-26", "\n".join(lines))
 
 
 class RefreshTablesTests(unittest.TestCase):
@@ -321,6 +478,15 @@ class ZkoDatesTests(unittest.TestCase):
         weeks = {d.isocalendar()[1] % 2 for d in dates}
         self.assertEqual(weeks, {0})  # even parity configured in the fixture
 
+    def test_explicit_zko_dates_list_is_used_as_is(self):
+        zcal = core.load_json(ZOHOR_MIN_CAL_FILE)
+        dates = odpad.zko_dates(zcal, 2026, "zohor", "M1")
+        self.assertEqual(dates, [dt.date(2026, 1, 12), dt.date(2026, 2, 9)])
+
+    def test_explicit_zko_dates_unknown_frequency_is_empty(self):
+        zcal = core.load_json(ZOHOR_MIN_CAL_FILE)
+        self.assertEqual(odpad.zko_dates(zcal, 2026, "zohor", "M3"), [])
+
 
 class ScheduleTests(unittest.TestCase):
     def setUp(self):
@@ -393,21 +559,55 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(sched.source(2099), "PDF")
 
 
+class ScheduleZohorParseTests(unittest.TestCase):
+    """Schedule accepts a parse argument: this covers it with parse_zohor instead of parse_sheet."""
+
+    def setUp(self):
+        self.cal = core.load_json(ZOHOR_MIN_CAL_FILE)
+
+    def test_items_zko_from_zohor_table(self):
+        csv_text = "2026-01-12,M1 M2\n2026-01-26,M2\n"
+        sched = odpad.Schedule(self.cal, {"2026|zohor": {"url": "x", "csv": csv_text}}, odpad.parse_zohor)
+        sub = {"zko": {"area": "zohor", "frequency": "M2"}}
+        dates = [d for d, _ in sched.items(sub, "zko", 2026)]
+        self.assertEqual(dates, [dt.date(2026, 1, 12), dt.date(2026, 1, 26)])
+
+    def test_covered_true_from_table(self):
+        sched = odpad.Schedule(self.cal, {"2026|zohor": {"url": "x", "csv": "2026-01-12,M1 M2\n"}},
+                               odpad.parse_zohor)
+        self.assertTrue(sched.covered({"zko": {"area": "zohor"}}, "zko", 2026))
+
+    def test_falls_back_to_explicit_zko_dates_without_table(self):
+        sched = odpad.Schedule(self.cal, {}, odpad.parse_zohor)
+        sub = {"zko": {"area": "zohor", "frequency": "M1"}}
+        dates = [d for d, _ in sched.items(sub, "zko", 2026)]
+        self.assertEqual(dates, [dt.date(2026, 1, 12), dt.date(2026, 2, 9)])
+
+
 class LoadScheduleTests(unittest.TestCase):
     def test_disabled_sheets_gives_empty_tables(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = make_cfg(d, sheets_enabled=False)
-            sched = odpad.load_schedule(cfg["modules"]["odpad"])
+            sched = odpad.load_schedule(cfg["modules"]["odpad"]["features"]["chorvatsky_grob"])
             self.assertEqual(sched.tables, {})
 
     def test_reads_cache_file_when_enabled(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = make_cfg(d, sheets_enabled=True)
-            cache_file = cfg["modules"]["odpad"]["sheets"]["cache_file"]
+            cache_file = cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]["sheets"]["cache_file"]
             core.save_json(cache_file, {"tables": {"2026|chgrob": {
                 "url": "x", "csv": read_fixture("sheet_chgrob_2026_v1.csv")}}})
-            sched = odpad.load_schedule(cfg["modules"]["odpad"])
+            sched = odpad.load_schedule(cfg["modules"]["odpad"]["features"]["chorvatsky_grob"])
             self.assertIn(2026, sched.tables)
+
+    def test_zohor_feature_uses_the_zohor_parser(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            fs = cfg["modules"]["odpad"]["features"]["zohor"]
+            core.save_json(fs["sheets"]["cache_file"], {"tables": {"2026|zohor": {
+                "url": "x", "csv": "2026-01-12,M1 M2\n"}}})
+            sched = odpad.load_schedule(fs)
+            self.assertIn("zohor", sched.tables.get(2026, {}))
 
 
 class TypeLabelTests(unittest.TestCase):
@@ -489,12 +689,22 @@ class ReminderMessageTests(unittest.TestCase):
         self.assertIn("Pripomienka", subject)
         self.assertNotIn("Nádoby vyložte", body)
 
+    def test_item_page_url_overrides_the_default_calendar_link(self):
+        items = [{"date": dt.date(2026, 12, 10), "type": "zko", "short": "ZKO", "label": "ZKO",
+                  "recipient": {"email": "a@b.cd"}, "page_url": "https://zohor.invalid/kalendar"}]
+        subject, body = odpad.reminder_message(items, dt.date(2026, 12, 9))
+        self.assertIn("https://zohor.invalid/kalendar", body)
+        self.assertNotIn(odpad.PAGE_URL, body)
+
 
 def html_item(date, wtype="plast", short="Plast", label="PKV – plasty", name="Ján",
-              area="Čierna Voda", collection_at="05:00"):
-    return {"date": date, "type": wtype, "short": short, "label": label,
+              area="Čierna Voda", collection_at="05:00", page_url=None):
+    item = {"date": date, "type": wtype, "short": short, "label": label,
             "recipient": {"email": "a@b.cd", "name": name}, "area": area,
             "collection_at": collection_at}
+    if page_url is not None:
+        item["page_url"] = page_url
+    return item
 
 
 class AreaNameTests(unittest.TestCase):
@@ -585,6 +795,12 @@ class ReminderHtmlTests(unittest.TestCase):
         out = odpad.reminder_html([html_item(dt.date(2026, 12, 11), name="")], self.TODAY)
         self.assertIn("Dobrý deň,<br>", out)
 
+    def test_item_page_url_is_used_for_the_calendar_button(self):
+        out = odpad.reminder_html([html_item(dt.date(2026, 12, 11),
+                                             page_url="https://zohor.invalid/kalendar")], self.TODAY)
+        self.assertIn('href="https://zohor.invalid/kalendar"', out)
+        self.assertNotIn(odpad.PAGE_URL, out)
+
 
 class DueRemindersTests(unittest.TestCase):
     """Covers core.due_reminder via due_reminders(): a reminder goes out at any run
@@ -598,7 +814,7 @@ class DueRemindersTests(unittest.TestCase):
     def _ctx(self, now, sub):
         cfg = make_cfg(self.tmp.name)
         add_recipient(cfg, "jan@example.com", sub)
-        return make_ctx(cfg, {"sent": {}}, now, FakeMailer())
+        return make_ctx(cfg, {}, now, FakeMailer())
 
     def test_not_due_before_reminder_time(self):
         sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]}
@@ -613,6 +829,7 @@ class DueRemindersTests(unittest.TestCase):
         result = odpad.due_reminders(ctx, self.cal, sched)
         self.assertIn("jan@example.com", result)
         self.assertEqual(result["jan@example.com"][0]["type"], "bio")
+        self.assertEqual(result["jan@example.com"][0]["page_url"], "https://example.invalid/kalendar")
 
     def test_not_due_at_or_after_collection_time(self):
         sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}],
@@ -652,6 +869,19 @@ class PageFingerprintTests(unittest.TestCase):
         with mock.patch("notifier.modules.odpad.core.http_get", return_value=b"<html></html>"):
             with self.assertRaises(RuntimeError):
                 odpad.page_fingerprint("https://example.invalid/kalendar")
+
+    def test_pattern_filters_matching_links_only(self):
+        html = b'<a href="/rozpis_2026.pdf">a</a><a href="/other.pdf">b</a>'
+        with mock.patch("notifier.modules.odpad.core.http_get",
+                        side_effect=lambda u, timeout=30: html if u.endswith("zohor") else b"x"):
+            fp = odpad.page_fingerprint("https://example.invalid/zohor", pattern=r"rozpis")
+        self.assertEqual(set(fp), {"https://example.invalid/rozpis_2026.pdf"})
+
+    def test_pattern_matching_nothing_raises(self):
+        html = b'<a href="/other.pdf">b</a>'
+        with mock.patch("notifier.modules.odpad.core.http_get", return_value=html):
+            with self.assertRaises(RuntimeError):
+                odpad.page_fingerprint("https://example.invalid/zohor", pattern=r"rozpis")
 
 
 class DescribeChangeTests(unittest.TestCase):
@@ -714,6 +944,15 @@ class CheckPageTests(unittest.TestCase):
         self.assertTrue(ok)
         recipients = {m[0] for m in ctx.mailer.sent}
         self.assertEqual(recipients, {"admin@example.com", "jan@example.com"})
+
+    def test_admin_mail_subject_names_the_municipality(self):
+        ctx = self._ctx()
+        with mock.patch("notifier.modules.odpad.core.http_get", side_effect=fake_http_get(b"v1")):
+            odpad.check_page(ctx, force=True)
+        with mock.patch("notifier.modules.odpad.core.http_get", side_effect=fake_http_get(b"v2")):
+            odpad.check_page(ctx, force=True)
+        subject = next(m[1] for m in ctx.mailer.sent if m[0] == "admin@example.com")
+        self.assertIn("Odpad Chorvátsky Grob:", subject)
 
     def test_mail_failure_keeps_retry_next_run(self):
         cfg = make_cfg(self.tmp.name)
@@ -838,22 +1077,21 @@ class CheckMissedTests(unittest.TestCase):
         missed = odpad.check_missed(ctx, self.cal, sched)
         self.assertEqual(missed, 0)
         self.assertEqual(mailer.sent, [])
-        self.assertIn("last_run_at", state)
+        self.assertIn("last_run_at", ctx.state)
 
     def test_reminder_sent_in_time_is_not_missed(self):
         cfg = self._cfg_with_sub("jan@example.com",
                                   {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]})
         mailer = FakeMailer()
-        state = {"sent": {}}
+        state = {}
+        sched = odpad.load_schedule(cfg["modules"]["odpad"]["features"]["chorvatsky_grob"])
         # the reminder for 2026-12-10 bio was sent successfully at 04:05
-        sched = odpad.load_schedule(core.resolve_config(
-            {"modules": {"odpad": cfg["modules"]["odpad"]}}, self.tmp.name)["modules"]["odpad"])
         ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 9, 23, 5, tzinfo=TZ), mailer)
         odpad.check_missed(ctx, self.cal, sched)  # establishes last_run_at = 23:05
         ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 10, 4, 5, tzinfo=TZ), mailer)
         due = odpad.due_reminders(ctx, self.cal, sched)
         key = due["jan@example.com"][0]["key"]
-        state["sent"][key] = ctx.now.isoformat()
+        ctx.state["sent"][key] = ctx.now.isoformat()
         ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 10, 5, 5, tzinfo=TZ), mailer)
         missed = odpad.check_missed(ctx, self.cal, sched)
         self.assertEqual(missed, 0)
@@ -863,8 +1101,8 @@ class CheckMissedTests(unittest.TestCase):
         cfg = self._cfg_with_sub("eva@example.com",
                                   {"types": ["ku"], "reminders": [{"days_before": 1, "at": "18:00"}]})
         mailer = FakeMailer()
-        state = {"sent": {}, "send_errors": {}}
-        sched = odpad.load_schedule(cfg["modules"]["odpad"])
+        state = {}
+        sched = odpad.load_schedule(cfg["modules"]["odpad"]["features"]["chorvatsky_grob"])
         # ku collection is 2026-12-04; notify at 2026-12-03 18:00; deadline 2026-12-04 05:00
         ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 3, 17, 5, tzinfo=TZ), mailer)
         odpad.check_missed(ctx, self.cal, sched)  # first run: last_run_at only
@@ -879,7 +1117,7 @@ class CheckMissedTests(unittest.TestCase):
                     mailer.send(email, *odpad.reminder_message(items, ctx.today))
                 except Exception as e:
                     for i in items:
-                        state.setdefault("send_errors", {})[i["key"]] = f"odoslanie zlyhalo: {e}"
+                        ctx.state.setdefault("send_errors", {})[i["key"]] = f"odoslanie zlyhalo: {e}"
             odpad.check_missed(ctx, self.cal, sched)
 
         mailer.fail = False  # SMTP is back up, so the admin report mail itself can go out
@@ -893,8 +1131,8 @@ class CheckMissedTests(unittest.TestCase):
         cfg = self._cfg_with_sub("eva@example.com",
                                   {"types": ["plast"], "reminders": [{"days_before": 1, "at": "18:00"}]})
         mailer = FakeMailer()
-        state = {"sent": {}, "send_errors": {}}
-        sched = odpad.load_schedule(cfg["modules"]["odpad"])
+        state = {}
+        sched = odpad.load_schedule(cfg["modules"]["odpad"]["features"]["chorvatsky_grob"])
         # plast collection 2026-12-11; the app does not run again until long after the deadline.
         ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 1, 10, 0, tzinfo=TZ), mailer)
         odpad.check_missed(ctx, self.cal, sched)
@@ -908,8 +1146,8 @@ class CheckMissedTests(unittest.TestCase):
                                   {"types": ["plast"], "reminders": [{"days_before": 1, "at": "18:00"}],
                                    "collection_at": "06:00"})
         mailer = FakeMailer()
-        state = {"sent": {}, "send_errors": {}}
-        sched = odpad.load_schedule(cfg["modules"]["odpad"])
+        state = {}
+        sched = odpad.load_schedule(cfg["modules"]["odpad"]["features"]["chorvatsky_grob"])
         ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 1, 10, 0, tzinfo=TZ), mailer)
         odpad.check_missed(ctx, self.cal, sched)
         ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 20, 9, 0, tzinfo=TZ), mailer)
@@ -928,148 +1166,488 @@ class FmtTsTests(unittest.TestCase):
         self.assertEqual(odpad.fmt_ts("2026-12-10T18:05:00"), "2026-12-10 18:05")
 
 
-# -------------------------------------------------------------------- module
+# ------------------------------------------------------------------ features
 
-class ModuleDefaultSettingsTests(unittest.TestCase):
-    def test_default_settings_shape(self):
-        settings = odpad.Module().default_settings()
-        self.assertTrue(settings["enabled"])
-        self.assertIn("page_check", settings)
-        self.assertIn("sheets", settings)
-
-    def test_resolve_settings_makes_paths_absolute(self):
-        settings = odpad.Module().default_settings()
-        odpad.Module().resolve_settings(settings, os.path.join(tempfile.gettempdir(), "data"))
-        self.assertTrue(os.path.isabs(settings["calendar_file"]))
-        self.assertTrue(os.path.isabs(settings["sheets"]["cache_file"]))
-        self.assertEqual(settings["page_check"]["url"], odpad.PAGE_URL)
-
-    def test_resolve_settings_keeps_custom_calendar_file(self):
-        settings = odpad.Module().default_settings()
-        settings["calendar_file"] = MIN_CAL_FILE
-        odpad.Module().resolve_settings(settings, os.path.join(tempfile.gettempdir(), "data"))
-        self.assertEqual(settings["calendar_file"], MIN_CAL_FILE)
-
-
-class ModuleSubscriptionErrorsTests(unittest.TestCase):
+class FeatureContextTests(unittest.TestCase):
     def setUp(self):
-        self.module = odpad.Module()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _base(self, recipients, state=None):
+        cfg = make_cfg(self.tmp.name)
+        cfg["recipients"] = recipients
+        return core.RunContext(cfg, "odpad", state if state is not None else {}, FakeMailer(),
+                               dt.datetime(2026, 12, 1, tzinfo=TZ), set(), False)
+
+    def test_subscribers_filtered_by_allowed_and_presence(self):
+        base = self._base([
+            {"id": "a", "email": "a@b.cd", "enabled": True,
+             "subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}},
+            {"id": "b", "email": "b@b.cd", "enabled": True,  # subscribed but not allowed
+             "subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"]}}},
+             "allowed": {"odpad": []}},
+            {"id": "c", "email": "c@b.cd", "enabled": True,  # allowed, but no chorvatsky_grob sub
+             "subscriptions": {"odpad": {"zohor": {"types": ["plast"]}}},
+             "allowed": {"odpad": ["chorvatsky_grob", "zohor"]}},
+        ])
+        fctx = odpad.FeatureContext(base, "chorvatsky_grob")
+        self.assertEqual([r["email"] for r, _ in fctx.subscribers], ["a@b.cd"])
+
+    def test_settings_and_state_are_the_feature_slice(self):
+        base = self._base([])
+        fctx = odpad.FeatureContext(base, "zohor")
+        self.assertEqual(fctx.settings["obec"], "zohor")
+        self.assertIs(fctx.state, base.state["features"]["zohor"])
+
+    def test_admin_mail_rewrites_odpad_subject_with_the_title(self):
+        base = self._base([])
+        fctx = odpad.FeatureContext(base, "zohor")
+        fctx.admin_mail("Odpad: zmena", "body")
+        self.assertEqual(base.mailer.sent[0][1], f"[{core.APP_NAME}] Odpad Zohor: zmena")
+
+    def test_admin_mail_leaves_other_subjects_unchanged(self):
+        base = self._base([])
+        fctx = odpad.FeatureContext(base, "chorvatsky_grob")
+        fctx.admin_mail("Iný predmet", "body")
+        self.assertEqual(base.mailer.sent[0][1], f"[{core.APP_NAME}] Iný predmet")
+
+
+class ModuleMigrateTests(unittest.TestCase):
+    def test_moves_flat_settings_into_features_chorvatsky_grob(self):
+        raw = {"modules": {"odpad": {
+            "enabled": True, "collection_at": "06:00",
+            "page_check": {"url": "https://old.invalid", "interval_hours": 12},
+            "sheets": {"enabled": True, "interval_days": 3},
+            "calendar_file": "custom.json",
+        }}, "recipients": []}
+        odpad.Module().migrate(raw)
+        settings = raw["modules"]["odpad"]
+        self.assertNotIn("page_check", settings)
+        self.assertNotIn("collection_at", settings)
+        grob = settings["features"]["chorvatsky_grob"]
+        self.assertEqual(grob["page_check"]["url"], "https://old.invalid")
+        self.assertEqual(grob["calendar_file"], "custom.json")
+
+    def test_settings_with_features_already_are_left_alone(self):
+        raw = {"modules": {"odpad": {"features": {"chorvatsky_grob": {"enabled": False}}}},
+               "recipients": []}
+        odpad.Module().migrate(raw)
+        self.assertEqual(raw["modules"]["odpad"]["features"]["chorvatsky_grob"]["enabled"], False)
+
+    def test_migrates_flat_subscription_and_grants_allowed(self):
+        raw = {"recipients": [{"email": "a@b.cd", "subscriptions": {"odpad": {
+            "types": ["bio"], "zko": {"area": "chgrob", "frequency": "F26"},
+            "reminders": [{"days_before": 1, "at": "18:00"}]}}}]}
+        odpad.Module().migrate(raw)
+        r = raw["recipients"][0]
+        self.assertEqual(r["subscriptions"]["odpad"]["chorvatsky_grob"]["types"], ["bio"])
+        self.assertEqual(r["allowed"]["odpad"], ["chorvatsky_grob"])
+
+    def test_migrate_is_idempotent_for_already_migrated_subscription(self):
+        raw = {"recipients": [{"email": "a@b.cd", "subscriptions": {"odpad": {
+            "chorvatsky_grob": {"types": ["bio"]}}}, "allowed": {"odpad": ["chorvatsky_grob"]}}]}
+        odpad.Module().migrate(raw)
+        self.assertEqual(raw["recipients"][0]["allowed"]["odpad"], ["chorvatsky_grob"])
+
+    def test_no_modules_or_recipients_keys_is_safe(self):
+        odpad.Module().migrate({})  # must not raise
+
+
+class MigrateStateTests(unittest.TestCase):
+    def test_moves_flat_state_into_features_chorvatsky_grob(self):
+        state = {"sent": {"a": "b"}, "page_fingerprint": {"x": "y"}, "last_run_at": "2026-12-01T10:00:00"}
+        odpad.migrate_state(state)
+        self.assertEqual(state, {"features": {"chorvatsky_grob": {
+            "sent": {"a": "b"}, "page_fingerprint": {"x": "y"}, "last_run_at": "2026-12-01T10:00:00"}}})
+
+    def test_already_migrated_state_is_left_alone(self):
+        state = {"features": {"chorvatsky_grob": {"sent": {}}, "zohor": {"sent": {}}}}
+        odpad.migrate_state(state)
+        self.assertEqual(set(state["features"]), {"chorvatsky_grob", "zohor"})
+
+    def test_empty_state_stays_empty(self):
+        state = {}
+        odpad.migrate_state(state)
+        self.assertEqual(state, {})
+
+
+class FeatureSubErrorsTests(unittest.TestCase):
+    def setUp(self):
         self.settings = {"calendar_file": MIN_CAL_FILE}
 
+    def test_invalid_sub_type(self):
+        self.assertEqual(odpad.feature_sub_errors("not-a-dict", self.settings, "who"),
+                         ["who: neplatný odber"])
+
     def test_unknown_type(self):
-        errors = self.module.subscription_errors({"types": ["nope"]}, self.settings, "who")
+        errors = odpad.feature_sub_errors({"types": ["nope"]}, self.settings, "who")
         self.assertTrue(any("neznámy typ" in e for e in errors))
 
     def test_zko_without_area(self):
-        errors = self.module.subscription_errors({"types": ["zko"]}, self.settings, "who")
+        errors = odpad.feature_sub_errors({"types": ["zko"]}, self.settings, "who")
         self.assertTrue(any("oblasť" in e for e in errors))
 
     def test_zko_without_frequency(self):
-        errors = self.module.subscription_errors(
-            {"types": ["zko"], "zko": {"area": "chgrob"}}, self.settings, "who")
+        errors = odpad.feature_sub_errors({"types": ["zko"], "zko": {"area": "chgrob"}},
+                                          self.settings, "who")
         self.assertTrue(any("frekvenciu" in e for e in errors))
 
     def test_missing_reminders(self):
-        errors = self.module.subscription_errors({"types": ["bio"], "reminders": []}, self.settings, "who")
+        errors = odpad.feature_sub_errors({"types": ["bio"], "reminders": []}, self.settings, "who")
         self.assertTrue(any("pripomienka" in e for e in errors))
 
     def test_invalid_collection_at(self):
-        errors = self.module.subscription_errors(
+        errors = odpad.feature_sub_errors(
             {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}],
              "collection_at": "nope"}, self.settings, "who")
         self.assertTrue(any("neplatný čas vývozu" in e for e in errors))
 
     def test_reminder_on_collection_day_at_or_after_collection_time_is_an_error(self):
-        errors = self.module.subscription_errors(
+        errors = odpad.feature_sub_errors(
             {"types": ["bio"], "reminders": [{"days_before": 0, "at": "06:00"}],
              "collection_at": "05:00"}, self.settings, "who")
         self.assertTrue(any("nie je pred" in e and "Zmeňte" in e for e in errors))
 
     def test_reminder_before_collection_time_is_valid(self):
-        errors = self.module.subscription_errors(
+        errors = odpad.feature_sub_errors(
             {"types": ["bio"], "reminders": [{"days_before": 0, "at": "04:00"}],
              "collection_at": "05:00"}, self.settings, "who")
         self.assertEqual(errors, [])
 
     def test_reminders_by_type_unknown_type(self):
-        errors = self.module.subscription_errors(
+        errors = odpad.feature_sub_errors(
             {"types": [], "reminders_by_type": {"nope": [{"days_before": 1, "at": "18:00"}]}},
             self.settings, "who")
         self.assertTrue(any("reminders_by_type" in e for e in errors))
 
     def test_valid_subscription_has_no_errors(self):
-        errors = self.module.subscription_errors(
+        errors = odpad.feature_sub_errors(
             {"types": ["zko", "bio"], "zko": {"area": "chgrob", "frequency": "F26"},
              "reminders": [{"days_before": 1, "at": "18:00"}]}, self.settings, "who")
         self.assertEqual(errors, [])
 
+    def test_zohor_subscription_without_zko_has_no_errors(self):
+        errors = odpad.feature_sub_errors(
+            {"types": ["plast"], "reminders": [{"days_before": 1, "at": "18:00"}]},
+            {"calendar_file": ZOHOR_MIN_CAL_FILE}, "who")
+        self.assertEqual(errors, [])
 
-class ModuleFormTests(unittest.TestCase):
+
+class RunFeatureTests(unittest.TestCase):
+    """run_feature() is what Module.run() calls per municipality; this covers it directly
+    (see ModuleRunIntegrationTests for the behaviour through Module.run() itself)."""
+
     def setUp(self):
-        self.module = odpad.Module()
-        self.cfg = {"modules": {"odpad": {"calendar_file": MIN_CAL_FILE}}}
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.http_patch = mock.patch("notifier.modules.odpad.core.http_get", side_effect=fake_http_get())
+        self.http_patch.start()
+        self.addCleanup(self.http_patch.stop)
+
+    def test_sends_due_reminder_and_returns_ok(self):
+        cfg = make_cfg(self.tmp.name, sheets_enabled=False)
+        add_recipient(cfg, "jan@example.com", {"types": ["bio"],
+                                                "reminders": [{"days_before": 1, "at": "18:00"}]})
+        mailer = FakeMailer()
+        ctx = make_ctx(cfg, {}, dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), mailer)
+        ok, notes = odpad.run_feature(ctx)
+        self.assertTrue(ok)
+        self.assertIn("1 reminder mail(s)", notes)
+        self.assertEqual(mailer.sent[0][0], "jan@example.com")
+
+
+class FeatureUpcomingTests(unittest.TestCase):
+    def test_lists_future_dates_within_range(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            settings = cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]
+            sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]}
+            rows = odpad.feature_upcoming(settings, sub, dt.date(2026, 12, 1), 60)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][0], dt.date(2026, 12, 10))
+            self.assertIn("Chorvátsky Grob", rows[0][1])
+
+    def test_empty_without_types(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            settings = cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]
+            self.assertEqual(odpad.feature_upcoming(settings, {"types": []}, dt.date(2026, 12, 1), 60), [])
+
+    def test_empty_when_subscription_invalid(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            settings = cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]
+            sub = {"types": ["zko"]}  # no area: invalid
+            self.assertEqual(odpad.feature_upcoming(settings, sub, dt.date(2026, 12, 1), 60), [])
+
+
+class FeatureFormHtmlParseTests(unittest.TestCase):
+    def setUp(self):
+        self.cal = core.load_json(MIN_CAL_FILE)
 
     def test_form_html_lists_types_and_default_collection_at(self):
-        html = self.module.form_html(self.cfg, None, "m_odpad_")
-        self.assertIn("m_odpad_type_bio", html)
+        html = odpad.feature_form_html(self.cal, None, "m_odpad_chorvatsky_grob_")
+        self.assertIn("m_odpad_chorvatsky_grob_type_bio", html)
         self.assertIn('value="05:00"', html)
 
     def test_form_parse_no_type_checked_returns_none(self):
-        self.assertIsNone(self.module.form_parse({}, None, self.cfg, "m_odpad_"))
+        self.assertIsNone(odpad.feature_form_parse(self.cal, {}, None, "m_odpad_chorvatsky_grob_"))
 
     def test_form_parse_builds_subscription(self):
-        form = {"m_odpad_type_bio": "on", "m_odpad_zko_area": "", "m_odpad_rem_days_0": "1",
-                "m_odpad_rem_at_0": "18:00", "m_odpad_collection_at": "06:30"}
-        sub = self.module.form_parse(form, None, self.cfg, "m_odpad_")
+        prefix = "m_odpad_chorvatsky_grob_"
+        form = {f"{prefix}type_bio": "on", f"{prefix}zko_area": "", f"{prefix}rem_days_0": "1",
+                f"{prefix}rem_at_0": "18:00", f"{prefix}collection_at": "06:30"}
+        sub = odpad.feature_form_parse(self.cal, form, None, prefix)
         self.assertEqual(sub["types"], ["bio"])
         self.assertNotIn("zko", sub)
         self.assertEqual(sub["reminders"], [{"days_before": 1, "at": "18:00"}])
         self.assertEqual(sub["collection_at"], "06:30")
 
     def test_form_parse_defaults_collection_at_when_blank(self):
-        form = {"m_odpad_type_bio": "on", "m_odpad_collection_at": ""}
-        sub = self.module.form_parse(form, None, self.cfg, "m_odpad_")
+        prefix = "m_odpad_chorvatsky_grob_"
+        form = {f"{prefix}type_bio": "on", f"{prefix}collection_at": ""}
+        sub = odpad.feature_form_parse(self.cal, form, None, prefix)
         self.assertEqual(sub["collection_at"], odpad.DEFAULT_COLLECTION_AT)
 
     def test_form_parse_keeps_invalid_collection_at_for_validation(self):
-        form = {"m_odpad_type_bio": "on", "m_odpad_collection_at": "nope"}
-        sub = self.module.form_parse(form, None, self.cfg, "m_odpad_")
+        prefix = "m_odpad_chorvatsky_grob_"
+        form = {f"{prefix}type_bio": "on", f"{prefix}collection_at": "nope"}
+        sub = odpad.feature_form_parse(self.cal, form, None, prefix)
         self.assertEqual(sub["collection_at"], "nope")
 
     def test_form_parse_with_zko_area_and_frequency(self):
-        form = {"m_odpad_type_zko": "on", "m_odpad_zko_area": "chgrob",
-                "m_odpad_zko_frequency": "F26", "m_odpad_collection_at": "05:00"}
-        sub = self.module.form_parse(form, None, self.cfg, "m_odpad_")
+        prefix = "m_odpad_chorvatsky_grob_"
+        form = {f"{prefix}type_zko": "on", f"{prefix}zko_area": "chgrob",
+                f"{prefix}zko_frequency": "F26", f"{prefix}collection_at": "05:00"}
+        sub = odpad.feature_form_parse(self.cal, form, None, prefix)
         self.assertEqual(sub["zko"], {"area": "chgrob", "frequency": "F26"})
 
-    def test_settings_html_and_parse_round_trip(self):
+    def test_single_area_calendar_hides_the_area_field(self):
+        zcal = core.load_json(ZOHOR_MIN_CAL_FILE)
+        html = odpad.feature_form_html(zcal, None, "m_odpad_zohor_")
+        self.assertIn('type="hidden" name="m_odpad_zohor_zko_area" value="zohor"', html)
+
+
+class FeatureSettingsHtmlParseTests(unittest.TestCase):
+    def test_round_trip(self):
         settings = {"page_check": {"interval_hours": 24}, "sheets": {"enabled": True, "interval_days": 7}}
-        html = self.module.settings_html(settings, {}, "m_odpad_")
-        self.assertIn("m_odpad_pdf_interval_hours", html)
-        form = {"m_odpad_pdf_interval_hours": "12", "m_odpad_sheets_enabled": "on",
-                "m_odpad_sheets_interval_days": "3"}
+        html = odpad.feature_settings_html(settings, {}, "m_odpad_chorvatsky_grob_")
+        self.assertIn("m_odpad_chorvatsky_grob_pdf_interval_hours", html)
+        form = {"m_odpad_chorvatsky_grob_pdf_interval_hours": "12",
+                "m_odpad_chorvatsky_grob_sheets_enabled": "on",
+                "m_odpad_chorvatsky_grob_sheets_interval_days": "3"}
         errors = []
-        self.module.settings_parse(form, settings, "m_odpad_", errors)
+        odpad.feature_settings_parse(form, settings, "m_odpad_chorvatsky_grob_", "Chorvátsky Grob", errors)
         self.assertEqual(errors, [])
         self.assertEqual(settings["page_check"]["interval_hours"], 12)
         self.assertEqual(settings["sheets"]["interval_days"], 3)
+        self.assertFalse(settings["enabled"])  # the "enabled" checkbox was absent from the form
 
-    def test_settings_parse_reports_out_of_range(self):
+    def test_reports_out_of_range_with_the_given_title(self):
         settings = {}
         errors = []
-        self.module.settings_parse({"m_odpad_pdf_interval_hours": "999"}, settings, "m_odpad_", errors)
-        self.assertTrue(errors)
+        odpad.feature_settings_parse({"m_odpad_zohor_pdf_interval_hours": "999"}, settings,
+                                     "m_odpad_zohor_", "Zohor", errors)
+        self.assertTrue(any("Zohor" in e for e in errors))
 
-    def test_summary(self):
-        self.assertEqual(self.module.summary({"types": ["bio", "plast"]}), "Odpad: bio, plast")
 
+class FeatureStatusRowsTests(unittest.TestCase):
     def test_status_rows(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = make_cfg(d)
-            rows = self.module.status_rows(cfg, {})
+            settings = cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]
+            rows = odpad.feature_status_rows(settings, {})
             labels = [label for label, _ in rows]
             self.assertIn("Posledná kontrola PDF", labels)
             self.assertIn("Lokálne tabuľky", labels)
+
+
+# -------------------------------------------------------------------- module
+
+class ModuleDefaultSettingsTests(unittest.TestCase):
+    def test_default_settings_shape(self):
+        settings = odpad.Module().default_settings()
+        self.assertTrue(settings["enabled"])
+        self.assertEqual(set(settings["features"]), {"chorvatsky_grob", "zohor"})
+        self.assertIn("page_check", settings["features"]["chorvatsky_grob"])
+        self.assertIn("sheets", settings["features"]["zohor"])
+
+    def test_resolve_settings_makes_paths_absolute(self):
+        settings = odpad.Module().default_settings()
+        odpad.Module().resolve_settings(settings, os.path.join(tempfile.gettempdir(), "data"))
+        grob = settings["features"]["chorvatsky_grob"]
+        self.assertTrue(os.path.isabs(grob["calendar_file"]))
+        self.assertTrue(os.path.isabs(grob["sheets"]["cache_file"]))
+        self.assertEqual(grob["page_check"]["url"], odpad.PAGE_URL)
+        zohor = settings["features"]["zohor"]
+        self.assertTrue(os.path.isabs(zohor["calendar_file"]))
+        self.assertEqual(zohor["page_check"]["url"], odpad.ZOHOR_URL)
+
+    def test_resolve_settings_keeps_custom_calendar_file(self):
+        settings = odpad.Module().default_settings()
+        settings["features"]["chorvatsky_grob"]["calendar_file"] = MIN_CAL_FILE
+        odpad.Module().resolve_settings(settings, os.path.join(tempfile.gettempdir(), "data"))
+        self.assertEqual(settings["features"]["chorvatsky_grob"]["calendar_file"], MIN_CAL_FILE)
+
+    def test_features_lists_both_obce_with_enabled_flag(self):
+        settings = odpad.Module().default_settings()
+        settings["features"]["zohor"]["enabled"] = False
+        feats = odpad.Module().features(settings)
+        self.assertEqual(feats, [("chorvatsky_grob", "Chorvátsky Grob", True),
+                                 ("zohor", "Zohor", False)])
+
+
+class ModuleSubscriptionErrorsTests(unittest.TestCase):
+    def setUp(self):
+        self.module = odpad.Module()
+        self.settings = {"features": {
+            "chorvatsky_grob": {"calendar_file": MIN_CAL_FILE},
+            "zohor": {"calendar_file": ZOHOR_MIN_CAL_FILE},
+        }}
+
+    def test_invalid_sub_type(self):
+        self.assertEqual(self.module.subscription_errors("x", self.settings, "who"),
+                         ["who: neplatný odber"])
+
+    def test_unknown_obec_is_reported(self):
+        errors = self.module.subscription_errors({"nope": {}}, self.settings, "who")
+        self.assertTrue(any("neznáma obec" in e for e in errors))
+
+    def test_delegates_to_feature_sub_errors(self):
+        errors = self.module.subscription_errors(
+            {"chorvatsky_grob": {"types": ["nope"]}}, self.settings, "who")
+        self.assertTrue(any("neznámy typ" in e for e in errors))
+
+    def test_valid_multi_obec_subscription_has_no_errors(self):
+        sub = {
+            "chorvatsky_grob": {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]},
+            "zohor": {"types": ["plast"], "reminders": [{"days_before": 1, "at": "18:00"}]},
+        }
+        self.assertEqual(self.module.subscription_errors(sub, self.settings, "who"), [])
+
+
+class ModuleFormHtmlTests(unittest.TestCase):
+    def setUp(self):
+        self.module = odpad.Module()
+        self.cfg = {"modules": {"odpad": {"features": {
+            "chorvatsky_grob": {"calendar_file": MIN_CAL_FILE},
+            "zohor": {"calendar_file": ZOHOR_MIN_CAL_FILE},
+        }}}}
+
+    def test_no_features_shows_a_hint(self):
+        html = self.module.form_html(self.cfg, None, "m_odpad_", features=[])
+        self.assertIn("Nemáte povolenú žiadnu obec", html)
+
+    def test_lists_only_the_allowed_feature(self):
+        html = self.module.form_html(self.cfg, None, "m_odpad_", features=["chorvatsky_grob"])
+        self.assertIn("Chorvátsky Grob", html)
+        self.assertNotIn("Zohor", html)
+        self.assertIn("m_odpad_chorvatsky_grob_type_bio", html)
+
+    def test_features_none_shows_every_obec(self):
+        html = self.module.form_html(self.cfg, None, "m_odpad_")
+        self.assertIn("Chorvátsky Grob", html)
+        self.assertIn("Zohor", html)
+
+
+class ModuleFormParseTests(unittest.TestCase):
+    def setUp(self):
+        self.module = odpad.Module()
+        self.cfg = {"modules": {"odpad": {"features": {
+            "chorvatsky_grob": {"calendar_file": MIN_CAL_FILE},
+            "zohor": {"calendar_file": ZOHOR_MIN_CAL_FILE},
+        }}}}
+
+    def test_builds_subscription_for_the_allowed_feature_only(self):
+        form = {"m_odpad_chorvatsky_grob_type_bio": "on", "m_odpad_chorvatsky_grob_collection_at": "05:00"}
+        sub = self.module.form_parse(form, None, self.cfg, "m_odpad_", features=["chorvatsky_grob"])
+        self.assertEqual(set(sub), {"chorvatsky_grob"})
+        self.assertEqual(sub["chorvatsky_grob"]["types"], ["bio"])
+
+    def test_feature_outside_features_param_keeps_its_old_subscription(self):
+        old = {"zohor": {"types": ["plast"]}}
+        sub = self.module.form_parse({}, old, self.cfg, "m_odpad_", features=["chorvatsky_grob"])
+        self.assertEqual(sub, {"zohor": {"types": ["plast"]}})
+
+    def test_no_subscription_at_all_returns_none(self):
+        self.assertIsNone(self.module.form_parse({}, None, self.cfg, "m_odpad_",
+                                                  features=["chorvatsky_grob"]))
+
+
+class ModuleSettingsHtmlParseTests(unittest.TestCase):
+    def setUp(self):
+        self.module = odpad.Module()
+
+    def test_settings_html_lists_both_obce(self):
+        settings = odpad.Module().default_settings()
+        html = self.module.settings_html(settings, {}, "m_odpad_")
+        self.assertIn("m_odpad_chorvatsky_grob_pdf_interval_hours", html)
+        self.assertIn("m_odpad_zohor_pdf_interval_hours", html)
+        self.assertIn("Chorvátsky Grob", html)
+        self.assertIn("Zohor", html)
+
+    def test_settings_parse_round_trip_for_both_obce(self):
+        settings = odpad.Module().default_settings()
+        form = {"m_odpad_chorvatsky_grob_pdf_interval_hours": "12",
+                "m_odpad_chorvatsky_grob_sheets_enabled": "on",
+                "m_odpad_chorvatsky_grob_sheets_interval_days": "3",
+                "m_odpad_zohor_pdf_interval_hours": "6",
+                "m_odpad_zohor_sheets_enabled": "on",
+                "m_odpad_zohor_sheets_interval_days": "5"}
+        errors = []
+        self.module.settings_parse(form, settings, "m_odpad_", errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(settings["features"]["chorvatsky_grob"]["sheets"]["interval_days"], 3)
+        self.assertEqual(settings["features"]["zohor"]["page_check"]["interval_hours"], 6)
+
+    def test_settings_parse_reports_out_of_range_for_one_obec(self):
+        settings = odpad.Module().default_settings()
+        form = {"m_odpad_chorvatsky_grob_pdf_interval_hours": "999",
+                "m_odpad_zohor_pdf_interval_hours": "6", "m_odpad_zohor_sheets_interval_days": "5"}
+        errors = []
+        self.module.settings_parse(form, settings, "m_odpad_", errors)
+        self.assertTrue(any("Chorvátsky Grob" in e for e in errors))
+
+    def test_settings_parse_removes_legacy_collection_at(self):
+        settings = odpad.Module().default_settings()
+        settings["collection_at"] = "06:00"
+        form = {"m_odpad_chorvatsky_grob_pdf_interval_hours": "24",
+                "m_odpad_chorvatsky_grob_sheets_interval_days": "7",
+                "m_odpad_zohor_pdf_interval_hours": "24",
+                "m_odpad_zohor_sheets_interval_days": "7"}
+        self.module.settings_parse(form, settings, "m_odpad_", [])
+        self.assertNotIn("collection_at", settings)
+
+
+class ModuleSummaryTests(unittest.TestCase):
+    def test_summary_lists_each_subscribed_obec_and_types(self):
+        module = odpad.Module()
+        sub = {"chorvatsky_grob": {"types": ["bio", "plast"]}, "zohor": {"types": ["zko"]}}
+        summary = module.summary(sub)
+        self.assertIn("Chorvátsky Grob (bio, plast)", summary)
+        self.assertIn("Zohor (zko)", summary)
+
+    def test_summary_of_empty_subscription(self):
+        self.assertEqual(odpad.Module().summary(None), "Odpad: ")
+
+
+class ModuleStatusRowsTests(unittest.TestCase):
+    def test_status_rows_cover_both_obce(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            rows = odpad.Module().status_rows(cfg, {})
+            labels = [label for label, _ in rows]
+            self.assertTrue(any(l.startswith("Chorvátsky Grob:") for l in labels))
+            self.assertTrue(any(l.startswith("Zohor:") for l in labels))
+
+    def test_status_rows_handle_the_pre_migration_state_shape(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            state = {"page_checked_at": "2026-12-01T10:00:00"}  # old flat state, no "features" key
+            rows = odpad.Module().status_rows(cfg, state)
+            grob_page = next(text for label, text in rows if label == "Chorvátsky Grob: Posledná kontrola PDF")
+            self.assertEqual(grob_page, "2026-12-01 10:00")
 
 
 class ModuleUpcomingTests(unittest.TestCase):
@@ -1077,7 +1655,7 @@ class ModuleUpcomingTests(unittest.TestCase):
         module = odpad.Module()
         with tempfile.TemporaryDirectory() as d:
             cfg = make_cfg(d)
-            sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]}
+            sub = {"chorvatsky_grob": {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]}}
             rows = module.upcoming(cfg, sub, dt.date(2026, 12, 1), 60)
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0][0], dt.date(2026, 12, 10))
@@ -1086,13 +1664,31 @@ class ModuleUpcomingTests(unittest.TestCase):
         module = odpad.Module()
         with tempfile.TemporaryDirectory() as d:
             cfg = make_cfg(d)
-            self.assertEqual(module.upcoming(cfg, {"types": []}, dt.date(2026, 12, 1), 60), [])
+            self.assertEqual(module.upcoming(cfg, {"chorvatsky_grob": {"types": []}},
+                                             dt.date(2026, 12, 1), 60), [])
 
     def test_upcoming_empty_when_subscription_invalid(self):
         module = odpad.Module()
         with tempfile.TemporaryDirectory() as d:
             cfg = make_cfg(d)
-            sub = {"types": ["zko"]}  # no area: invalid
+            sub = {"chorvatsky_grob": {"types": ["zko"]}}  # no area: invalid
+            self.assertEqual(module.upcoming(cfg, sub, dt.date(2026, 12, 1), 60), [])
+
+    def test_upcoming_respects_the_features_filter(self):
+        module = odpad.Module()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            sub = {"chorvatsky_grob": {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]}}
+            self.assertEqual(module.upcoming(cfg, sub, dt.date(2026, 12, 1), 60, features=["zohor"]), [])
+            self.assertEqual(len(module.upcoming(cfg, sub, dt.date(2026, 12, 1), 60,
+                                                 features=["chorvatsky_grob"])), 1)
+
+    def test_upcoming_skips_a_disabled_obec(self):
+        module = odpad.Module()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]["enabled"] = False
+            sub = {"chorvatsky_grob": {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]}}
             self.assertEqual(module.upcoming(cfg, sub, dt.date(2026, 12, 1), 60), [])
 
 
@@ -1116,10 +1712,10 @@ class ModuleRunIntegrationTests(unittest.TestCase):
                                                 "reminders": [{"days_before": 1, "at": "18:00"}]})
         mailer = FakeMailer()
         state = {}
-        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), mailer)
+        ctx = make_base_ctx(cfg, state, dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), mailer)
         ok, notes = odpad.Module().run(ctx)
         self.assertTrue(ok)
-        self.assertIn("1 reminder mail(s)", notes)
+        self.assertIn("chorvatsky_grob: 1 reminder mail(s)", notes)
         self.assertEqual(len(mailer.sent), 1)
         self.assertEqual(mailer.sent[0][0], "jan@example.com")
         # the reminder goes out as text and HTML
@@ -1133,12 +1729,12 @@ class ModuleRunIntegrationTests(unittest.TestCase):
         mailer = FakeMailer()
         mailer.fail = True
         state = {}
-        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), mailer)
+        ctx = make_base_ctx(cfg, state, dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), mailer)
         ok, notes = odpad.Module().run(ctx)
         self.assertFalse(ok)
-        self.assertIn("0 reminder mail(s)", notes)
-        key = next(iter(state["send_errors"]))
-        self.assertIn("SMTP 421", state["send_errors"][key])
+        self.assertIn("chorvatsky_grob: 0 reminder mail(s)", notes)
+        key = next(iter(state["features"]["chorvatsky_grob"]["send_errors"]))
+        self.assertIn("SMTP 421", state["features"]["chorvatsky_grob"]["send_errors"][key])
 
     def test_run_is_not_ok_when_reminder_was_missed(self):
         cfg = self._cfg()
@@ -1146,19 +1742,29 @@ class ModuleRunIntegrationTests(unittest.TestCase):
                                                 "reminders": [{"days_before": 1, "at": "18:00"}]})
         mailer = FakeMailer()
         state = {}
-        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 1, 10, 0, tzinfo=TZ), mailer)
+        ctx = make_base_ctx(cfg, state, dt.datetime(2026, 12, 1, 10, 0, tzinfo=TZ), mailer)
         odpad.Module().run(ctx)  # first run: establishes last_run_at
-        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 20, 9, 0, tzinfo=TZ), mailer)
+        ctx = make_base_ctx(cfg, state, dt.datetime(2026, 12, 20, 9, 0, tzinfo=TZ), mailer)
         ok, notes = odpad.Module().run(ctx)
         self.assertFalse(ok)
         self.assertTrue(any("missed reminder" in n for n in notes))
 
-    def test_run_disabled_module_is_not_called_by_main_but_run_itself_still_works(self):
-        # the "enabled" flag is handled by __main__.run(), not by Module.run() itself
+    def test_run_without_subscribers_is_ok_and_notes_every_obec(self):
         cfg = self._cfg()
         mailer = FakeMailer()
-        ok, notes = odpad.Module().run(make_ctx(cfg, {}, dt.datetime(2026, 12, 1, tzinfo=TZ), mailer))
+        ctx = make_base_ctx(cfg, {}, dt.datetime(2026, 12, 1, tzinfo=TZ), mailer)
+        ok, notes = odpad.Module().run(ctx)
         self.assertTrue(ok)
+        self.assertEqual(set(notes), {"chorvatsky_grob: no subscribers", "zohor: no subscribers"})
+
+    def test_run_skips_a_disabled_obec_without_a_note(self):
+        cfg = self._cfg()
+        cfg["modules"]["odpad"]["features"]["zohor"]["enabled"] = False
+        mailer = FakeMailer()
+        ctx = make_base_ctx(cfg, {}, dt.datetime(2026, 12, 1, tzinfo=TZ), mailer)
+        ok, notes = odpad.Module().run(ctx)
+        self.assertTrue(ok)
+        self.assertEqual(notes, ["chorvatsky_grob: no subscribers"])
 
 
 if __name__ == "__main__":

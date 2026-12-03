@@ -1,7 +1,6 @@
 {
   "timezone": "Europe/Bratislava",
   "admin_email": "admin@example.com",
-
   "smtp": {
     "host": "smtp.example.com",
     "port": 587,
@@ -10,31 +9,43 @@
     "password_file": "smtp_password",
     "from": "Upozornenia <upozornenia@example.com>"
   },
-
   "kuma": {
     "push_url": ""
   },
-
   "logging": {
     "level": "INFO",
     "syslog": false,
     "file": ""
   },
-
   "modules": {
     "odpad": {
       "enabled": true,
-      "page_check": {
-        "url": "https://www.chorvatskygrob.sk/21931/odpadovy-kalendar",
-        "interval_hours": 24
-      },
-      "sheets": {
-        "enabled": true,
-        "interval_days": 7
+      "features": {
+        "chorvatsky_grob": {
+          "enabled": true,
+          "page_check": {
+            "url": "https://www.chorvatskygrob.sk/21931/odpadovy-kalendar",
+            "interval_hours": 24
+          },
+          "sheets": {
+            "enabled": true,
+            "interval_days": 7
+          }
+        },
+        "zohor": {
+          "enabled": true,
+          "page_check": {
+            "url": "https://www.obeczohor.sk/18908/komunalny-odpad",
+            "interval_hours": 24
+          },
+          "sheets": {
+            "enabled": true,
+            "interval_days": 7
+          }
+        }
       }
     }
   },
-
   "recipients": [
     {
       "id": "jan",
@@ -42,13 +53,63 @@
       "name": "Ján",
       "subscriptions": {
         "odpad": {
-          "types": ["zko", "bio", "ku", "plast", "papier", "seko", "akcie"],
-          "zko": {"area": "chgrob", "frequency": "F26"},
-          "reminders": [{"days_before": 1, "at": "18:00"}],
-          "reminders_by_type": {
-            "akcie": [{"days_before": 3, "at": "18:00"}, {"days_before": 1, "at": "18:00"}]
+          "chorvatsky_grob": {
+            "types": [
+              "zko",
+              "bio",
+              "ku",
+              "plast",
+              "papier",
+              "seko",
+              "akcie"
+            ],
+            "zko": {
+              "area": "chgrob",
+              "frequency": "F26"
+            },
+            "reminders": [
+              {
+                "days_before": 1,
+                "at": "18:00"
+              }
+            ],
+            "reminders_by_type": {
+              "akcie": [
+                {
+                  "days_before": 3,
+                  "at": "18:00"
+                },
+                {
+                  "days_before": 1,
+                  "at": "18:00"
+                }
+              ]
+            }
+          },
+          "zohor": {
+            "types": [
+              "zko",
+              "plast",
+              "papier"
+            ],
+            "zko": {
+              "area": "zohor",
+              "frequency": "M2"
+            },
+            "reminders": [
+              {
+                "days_before": 1,
+                "at": "19:00"
+              }
+            ]
           }
         }
+      },
+      "allowed": {
+        "odpad": [
+          "chorvatsky_grob",
+          "zohor"
+        ]
       }
     },
     {
@@ -56,10 +117,30 @@
       "email": "eva@example.com",
       "subscriptions": {
         "odpad": {
-          "types": ["plast", "papier", "papier_1100l"],
-          "reminders": [{"days_before": 2, "at": "08:00"}, {"days_before": 1, "at": "20:00"}],
-          "collection_at": "06:30"
+          "chorvatsky_grob": {
+            "types": [
+              "plast",
+              "papier",
+              "papier_1100l"
+            ],
+            "reminders": [
+              {
+                "days_before": 2,
+                "at": "08:00"
+              },
+              {
+                "days_before": 1,
+                "at": "20:00"
+              }
+            ],
+            "collection_at": "06:30"
+          }
         }
+      },
+      "allowed": {
+        "odpad": [
+          "chorvatsky_grob"
+        ]
       }
     }
   ]

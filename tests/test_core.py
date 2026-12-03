@@ -15,6 +15,7 @@ from unittest import mock
 from zoneinfo import ZoneInfo
 
 from notifier import core
+from notifier.modules import odpad
 from tests._helpers import base_raw_config, write_config
 
 TZ = ZoneInfo("Europe/Bratislava")
@@ -145,9 +146,19 @@ class ConfigTests(unittest.TestCase):
         raw = {"recipients": [{"email": "a@b.cd"}]}
         cfg = core.resolve_config(raw, os.path.join(tempfile.gettempdir(), "base"))
         self.assertIn("odpad", cfg["modules"])
-        self.assertTrue(os.path.isabs(cfg["modules"]["odpad"]["calendar_file"]))
-        self.assertTrue(os.path.isabs(cfg["modules"]["odpad"]["sheets"]["cache_file"]))
+        feats = cfg["modules"]["odpad"]["features"]
+        self.assertTrue(os.path.isabs(feats["chorvatsky_grob"]["calendar_file"]))
+        self.assertTrue(os.path.isabs(feats["chorvatsky_grob"]["sheets"]["cache_file"]))
+        self.assertIn("zohor", feats)
         self.assertEqual(cfg["recipients"][0]["subscriptions"], {})
+
+    def test_resolve_config_migrates_old_flat_subscription(self):
+        raw = {"recipients": [{"email": "a@b.cd", "subscriptions": {"odpad": {
+            "types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]}}}]}
+        cfg = core.resolve_config(raw, tempfile.gettempdir())
+        sub = cfg["recipients"][0]["subscriptions"]["odpad"]
+        self.assertIn("chorvatsky_grob", sub)
+        self.assertEqual(cfg["recipients"][0]["allowed"]["odpad"], ["chorvatsky_grob"])
 
     def test_resolve_config_does_not_mutate_input(self):
         raw = {"recipients": []}
@@ -239,6 +250,44 @@ class ConfigTests(unittest.TestCase):
     def test_recipient_key_prefers_id(self):
         self.assertEqual(core.recipient_key({"id": "x", "email": "a@b.cd"}), "x")
         self.assertEqual(core.recipient_key({"email": "a@b.cd"}), "a@b.cd")
+
+
+class CoreMigrateTests(unittest.TestCase):
+    def test_delegates_to_every_module(self):
+        raw = {"modules": {"odpad": {"page_check": {"url": "x"}, "sheets": {}, "calendar_file": "c.json"}},
+               "recipients": []}
+        core.migrate(raw)
+        self.assertIn("features", raw["modules"]["odpad"])
+
+    def test_returns_the_same_object(self):
+        raw = {}
+        self.assertIs(core.migrate(raw), raw)
+
+
+class AllowedFeaturesTests(unittest.TestCase):
+    """core.allowed_features() backs the per-feature permissions of the web UI."""
+
+    def setUp(self):
+        self.module = odpad.Module()
+        self.settings = {"features": {
+            "chorvatsky_grob": {"enabled": True}, "zohor": {"enabled": False}}}
+
+    def test_module_without_features_returns_none(self):
+        self.assertIsNone(core.allowed_features({}, "odpad", core.Module(), {}, admin=False))
+        self.assertIsNone(core.allowed_features({}, "odpad", core.Module(), {}, admin=True))
+
+    def test_admin_gets_every_enabled_feature_but_not_a_disabled_one(self):
+        feats = core.allowed_features({}, "odpad", self.module, self.settings, admin=True)
+        self.assertEqual(feats, ["chorvatsky_grob"])
+
+    def test_user_without_grant_gets_nothing(self):
+        r = {"allowed": {"odpad": []}}
+        self.assertEqual(core.allowed_features(r, "odpad", self.module, self.settings, admin=False), [])
+
+    def test_user_with_grant_gets_only_enabled_granted_features(self):
+        r = {"allowed": {"odpad": ["chorvatsky_grob", "zohor"]}}
+        feats = core.allowed_features(r, "odpad", self.module, self.settings, admin=False)
+        self.assertEqual(feats, ["chorvatsky_grob"])  # zohor is disabled, excluded though granted
 
 
 # ---------------------------------------------------------------- schedules

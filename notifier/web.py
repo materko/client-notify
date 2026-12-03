@@ -41,7 +41,7 @@ log = logging.getLogger("notifier.web")
 # ---------------------------------------------------------------- config ---
 
 def read_raw():
-    raw = core.load_json(CONFIG) if os.path.exists(CONFIG) else core.default_config()
+    raw = core.migrate(core.load_json(CONFIG) if os.path.exists(CONFIG) else core.default_config())
     for r in raw.setdefault("recipients", []):
         r.setdefault("id", uuid.uuid4().hex[:12])
         r.setdefault("subscriptions", {})
@@ -90,6 +90,60 @@ def enabled_modules(cfg):
 
 def prefix(key):
     return f"m_{key}_"
+
+
+def form_features(cfg, r, key, m, admin):
+    """Return the feature keys the form shows for one module (None = module without features).
+
+    - An admin sees every enabled feature, other users the features allowed to them.
+    """
+    return core.allowed_features(r, key, m, cfg["modules"][key], admin)
+
+
+def visible_modules(cfg, r, admin):
+    """Return [(key, module, features)] of the modules the recipient form shows."""
+    out = []
+    for k, m in enabled_modules(cfg):
+        feats = form_features(cfg, r, k, m, admin)
+        if feats is None or feats:
+            out.append((k, m, feats))
+    return out
+
+
+def allowed_html(cfg, r):
+    """Return the admin checkboxes that allow the features of every module to one recipient."""
+    parts = []
+    for k, m in MODULES.items():
+        feats = m.features(cfg["modules"][k])
+        if not feats:
+            continue
+        granted = set(((r.get("allowed") or {}).get(k)) or [])
+        boxes = "".join(checkbox(f"allow_{k}_{f}", title + ("" if on else " (vypnutá)"), f in granted)
+                        for f, title, on in feats)
+        parts.append(f"<h3>{esc(m.title)}</h3>{boxes}")
+    if not parts:
+        return ""
+    return ('<fieldset><legend>Povolenia</legend><p class="muted">Používateľ vidí a dostáva iba '
+            'povolené funkcionality.</p>' + "".join(parts) + "</fieldset>")
+
+
+def allowed_from_form(form, cfg):
+    """Return recipients[].allowed from the admin checkboxes."""
+    return {k: [f for f, _, _ in m.features(cfg["modules"][k]) if f"allow_{k}_{f}" in form]
+            for k, m in MODULES.items() if m.features(cfg["modules"][k])}
+
+
+def permission_errors(r, cfg):
+    """Return errors for subscriptions of features that the recipient is not allowed to use."""
+    errors = []
+    for k, m in MODULES.items():
+        feats = {f: title for f, title, _ in m.features(cfg["modules"][k])}
+        granted = set(((r.get("allowed") or {}).get(k)) or [])
+        for f in ((r.get("subscriptions") or {}).get(k) or {}):
+            if f in feats and f not in granted:
+                errors.append(f"Odber {m.title} – {feats[f]} nie je povolený. "
+                              f"Zaškrtnite povolenie alebo zrušte odber.")
+    return errors
 
 
 # -------------------------------------------------------------- identity ---
@@ -157,10 +211,16 @@ def recipient_form(ident, raw, r, admin_view):
     if admin_view:
         extra = (f'<label>Login v Authelia (prázdne = iba e-mail bez prihlásenia)<br>'
                  f'<input type="text" name="username" value="{esc(r.get("username", ""))}"></label>')
+    admin_features = admin_view or ident.admin  # the admin form shows every enabled feature
+    shown = visible_modules(cfg, r, admin_features)
     modules = "".join(
         f'<fieldset><legend>{esc(m.title)}</legend>'
-        f'{m.form_html(cfg, (r.get("subscriptions") or {}).get(k), prefix(k))}</fieldset>'
-        for k, m in enabled_modules(cfg))
+        f'{m.form_html(cfg, (r.get("subscriptions") or {}).get(k), prefix(k), feats)}</fieldset>'
+        for k, m, feats in shown)
+    if not shown:
+        modules = '<p class="muted">Admin vám zatiaľ nepovolil žiadne upozornenia.</p>'
+    if admin_view:
+        modules = allowed_html(cfg, r) + modules
     return f"""
 <form method="post" action="/save">
 {hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}{hidden("admin_view", "1" if admin_view else "")}
@@ -181,8 +241,10 @@ def upcoming_rows(cfg, r, days):
     rows = []
     for key, sub in (r.get("subscriptions") or {}).items():
         if key in MODULES:
-            rows += [(d, MODULES[key].title, label, src)
-                     for d, label, src in MODULES[key].upcoming(cfg, sub, today, days)]
+            m = MODULES[key]
+            feats = form_features(cfg, r, key, m, admin=False)  # the run sends only allowed features
+            rows += [(d, m.title, label, src)
+                     for d, label, src in m.upcoming(cfg, sub, today, days, feats)]
     return sorted(rows)
 
 
@@ -201,7 +263,12 @@ def upcoming(raw, r, days=30):
 
 # ----------------------------------------------------------------- forms ---
 
-def recipient_from_form(form, old, cfg, admin_view):
+def recipient_from_form(form, old, cfg, admin_view, admin=False):
+    """Return the recipient from the form.
+
+    - admin_view: an admin edits another user, the permission checkboxes set recipients[].allowed.
+    - admin without admin_view: an admin edits the own record, the subscribed features become allowed.
+    """
     r = dict(old)
     r["email"] = form.get("email", "").strip()
     r["name"] = form.get("name", "").strip()
@@ -210,14 +277,21 @@ def recipient_from_form(form, old, cfg, admin_view):
         r["username"] = form.get("username", "").strip()
         if not r["username"]:
             r.pop("username")
+        r["allowed"] = allowed_from_form(form, cfg)
     subs = dict(old.get("subscriptions") or {})
-    for key, m in enabled_modules(cfg):
-        sub = m.form_parse(form, subs.get(key), cfg, prefix(key))
+    for key, m, feats in visible_modules(cfg, old, admin_view or admin):
+        sub = m.form_parse(form, subs.get(key), cfg, prefix(key), feats)
         if sub is None:
             subs.pop(key, None)
         else:
             subs[key] = sub
     r["subscriptions"] = subs
+    if admin and not admin_view:
+        allowed = {k: list(v) for k, v in (old.get("allowed") or {}).items()}
+        for key, sub in subs.items():
+            if key in MODULES and MODULES[key].features(cfg["modules"][key]):
+                allowed[key] = sorted(set(allowed.get(key, [])) | set(sub))
+        r["allowed"] = allowed
     return r
 
 
@@ -271,8 +345,10 @@ def save_recipient(ident, form, test_only=False):
             if rid and (own is None or own.get("id") != rid):
                 raise Response("403 Forbidden", "Môžete meniť iba vlastné nastavenia.")
             old = own or {"id": uuid.uuid4().hex[:12], "username": ident.user}
-        r = recipient_from_form(form, old, cfg, admin_view)
+        r = recipient_from_form(form, old, cfg, admin_view, ident.admin)
         errors = core.recipient_errors(r, cfg, "Formulár")
+        if admin_view:
+            errors += permission_errors(r, cfg)
         if admin_view and r.get("username"):
             other = find(raw, username=r["username"])
             if other and other.get("id") != r.get("id"):
@@ -313,6 +389,8 @@ def view_users(ident, raw, query):
     rows = ""
     for r in sorted(raw["recipients"], key=lambda x: (x.get("username") or "~", x.get("email", ""))):
         subs = "; ".join(MODULES[k].summary(s) for k, s in r.get("subscriptions", {}).items() if k in MODULES)
+        if not any((r.get("allowed") or {}).values()):
+            subs = (subs + " " if subs else "") + "(bez povolení)"
         rows += f"""<tr><td>{esc(r.get("username", "–"))}</td><td>{esc(r.get("email"))}</td>
 <td>{esc(r.get("name", ""))}</td><td>{esc(subs)}</td><td>{"áno" if r.get("enabled", True) else "nie"}</td>
 <td><a href="/admin/user?id={esc(r["id"])}">Upraviť</a>

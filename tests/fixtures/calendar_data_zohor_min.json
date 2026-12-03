@@ -1,0 +1,29 @@
+{
+  "source_url": "https://example.invalid/zohor",
+  "types": {
+    "zko": "Zmesovy komunalny odpad",
+    "plast": "Plast",
+    "papier": "Papier"
+  },
+  "short_names": {
+    "zko": "Zmesovy odpad",
+    "plast": "Plast",
+    "papier": "Papier"
+  },
+  "zko": {
+    "areas": {"zohor": {"name": "Zohor"}},
+    "frequencies": {"M1": "1x mesacne", "M2": "2x mesacne"}
+  },
+  "years": {
+    "2026": {
+      "zko_dates": {
+        "M1": ["2026-01-12", "2026-02-09"],
+        "M2": ["2026-01-12", "2026-01-26", "2026-02-09"]
+      },
+      "dates": {
+        "plast": ["2026-04-07"],
+        "papier": ["2026-02-02"]
+      }
+    }
+  }
+}

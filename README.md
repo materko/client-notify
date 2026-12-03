@@ -13,7 +13,18 @@
 
 | Modul | Obsah |
 |---|---|
-| [`odpad`](notifier/modules/odpad/README.md) | Pripomienky vývozu odpadu v obci Chorvátsky Grob. |
+| [`odpad`](notifier/modules/odpad/README.md) | Pripomienky vývozu odpadu. Funkcionality sú obce Chorvátsky Grob a Zohor. |
+
+## Funkcionality a povolenia
+
+- Modul môže mať funkcionality, napríklad modul `odpad` má jednu funkcionalitu pre každú obec.
+- Každá funkcionalita má vlastné nastavenia v `modules.<modul>.features.<funkcionalita>`.
+- Admin zapne alebo vypne funkcionalitu pre všetkých v nastaveniach modulu.
+- Admin povolí funkcionalitu jednotlivému používateľovi v jeho detaile (sekcia Povolenia).
+- Používateľ vidí a odoberá iba povolené funkcionality. Bez povolenia nevidí modul vôbec.
+- Admin má pre svoj vlastný odber všetky zapnuté funkcionality.
+- Modul bez funkcionalít vidí každý používateľ.
+- Starší `config.json` (odpad iba pre Chorvátsky Grob) prevedie aplikácia sama a existujúcim odberateľom povolí Chorvátsky Grob.
 
 ## Súbory
 
@@ -44,7 +55,9 @@ Adresár `./data` (`/data` v kontajneri, vlastník UID 10001) obsahuje:
 | `admin_email`, `smtp`, `kuma`, `logging`, `timezone` | Spoločné nastavenia. |
 | `web_url` | Adresa Web UI pre odkaz na nastavenia odberu v e-mailoch. Prázdna hodnota = e-mail bez odkazu. |
 | `modules.<modul>` | Nastavenia modulu. `enabled: false` modul vypne. |
+| `modules.<modul>.features.<funkcionalita>` | Nastavenia funkcionality. `enabled: false` funkcionalitu vypne. |
 | `recipients[]` | Používatelia: `id`, `username` (login v Authelia), `email`, `name`, `enabled`. |
+| `recipients[].allowed.<modul>` | Zoznam funkcionalít modulu, ktoré admin používateľovi povolil. |
 | `recipients[].subscriptions.<modul>` | Odber používateľa v module. Bez kľúča používateľ modul neodoberá. |
 
 ## Predpoklady na hostiteľovi
@@ -166,5 +179,8 @@ access_control:
 - Beh netreba sieť ani skutočný SMTP: testy nahradia `core.http_get` a `core.Mailer.send`.
 - Spustite celú sadu príkazom `python -X utf8 -m unittest discover -s tests -t .` z koreňa repozitára.
 - Spustite iba jeden súbor príkazom `python -X utf8 -m unittest tests.test_odpad`.
-- Fixtúry (tabuľka Google Sheets, malý `calendar_data.json`) sú v `tests/fixtures/`.
+- Fixtúry (tabuľka Google Sheets, HTML tabuľka Zohor, malé kalendáre) sú v `tests/fixtures/`.
 - Každá nová funkcia alebo metóda v `notifier/` potrebuje aspoň jeden nový test.
+- Pokrytie zmerajte nástrojom coverage.py (`pip install coverage`, mimo image):
+  `python -X utf8 -m coverage run --branch --source=notifier -m unittest discover -s tests -t .`,
+  potom `python -m coverage report -m`.
