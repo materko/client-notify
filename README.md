@@ -26,7 +26,8 @@
 - Nastavenia odberu funkcionality sa zobrazia až po uložení povolenia, aj adminovi v detaile používateľa.
 - Používateľ vidí a odoberá iba povolené funkcionality. Nepovolenú funkcionalitu nevidí vôbec, bez povolenia nevidí ani modul.
 - Keď admin povolenie modulu alebo funkcionality zruší, aplikácia pri uložení zmaže aj jeho odber.
-- Admin má pre svoj vlastný odber všetky zapnuté funkcionality.
+- Admin má na stránke Moje nastavenia to isté čo každý používateľ: iba povolené moduly a funkcionality.
+  Svoje povolenia si nastaví v Používatelia → svoj účet → Povolenia.
 - Modul bez funkcionalít vidí iba používateľ, ktorému ho admin povolí (`recipients[].allowed.<modul> = []`).
 - Starší `config.json` (odpad iba pre Chorvátsky Grob) prevedie aplikácia sama a existujúcim odberateľom povolí Chorvátsky Grob.
 

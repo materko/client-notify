@@ -525,15 +525,12 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
     if admin_view:
         extra = (f'<label>Login v Authelia (prázdne = iba e-mail bez prihlásenia)<br>'
                  f'<input type="text" name="username" value="{esc(r.get("username", ""))}"></label>')
-    own_admin = ident.admin and not admin_view  # the own form of an admin shows every enabled feature
-    shown = visible_modules(cfg, r, own_admin)
+    manage = admin_view  # the own page of an admin is the same as the page of every user
+    shown = visible_modules(cfg, r, False)  # everybody sees only the allowed modules and features, also the admin
     modules = "".join(
         f'<fieldset><legend>{esc(m.title)}</legend>'
         f'{m.form_html(cfg, (r.get("subscriptions") or {}).get(k), prefix(k), feats)}</fieldset>'
         for k, m, feats in shown)
-    if not shown:
-        modules = ('<p class="muted">Najprv zaškrtnite moduly a funkcionality v tabe Povolenia a uložte.</p>'
-                   if admin_view else '<p class="muted">Admin vám zatiaľ nepovolil žiadne upozornenia.</p>')
     contact = f"""<fieldset><legend>Kontakt</legend>
 <label>E-mail<br><input type="email" name="email" required value="{esc(r.get("email", ""))}"></label>
 <p class="field-act"><button type="submit" class="secondary" formaction="/test-mail">Poslať testovací e-mail</button>
@@ -543,10 +540,20 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
 {checkbox("enabled", "Posielať upozornenia", r.get("enabled", True))}
 </fieldset>"""
     subscribed = any(MODULES[k].summary(s) for k, s in (r.get("subscriptions") or {}).items() if k in MODULES)
-    items = [("terminy", "Termíny", upcoming(raw, r) or '<p class="muted">Zatiaľ nemáte žiadny odber.</p>', ""),
-             ("odbery", "Odbery", modules, "ok" if subscribed else "off"),
-             ("kontakt", "Kontakt", contact, "")]
-    perms = allowed_html(cfg, r) if admin_view else ""
+    items = [("kontakt", "Kontakt", contact, "")]
+    if shown:  # without an allowed module the page has no dates and no subscriptions
+        items[:0] = [("terminy", "Termíny", upcoming(raw, r) or '<p class="muted">Zatiaľ nemáte žiadny odber.</p>', ""),
+                     ("odbery", "Odbery", modules, "ok" if subscribed else "off")]
+    perms = allowed_html(cfg, r) if manage else ""
+    note = ""
+    if not shown:
+        if perms:
+            note = '<p class="muted">Najprv zaškrtnite moduly a funkcionality v tabe Povolenia a uložte.</p>'
+        elif ident.admin and r.get("id"):
+            note = (f'<p class="muted">Nemáte povolený žiadny modul. Povoľte si ho v '
+                    f'<a href="/admin/user?id={esc(r["id"])}&amp;tab=povolenia">Používatelia → váš účet → Povolenia</a>.</p>')
+        else:
+            note = '<p class="muted">Admin vám zatiaľ nepovolil žiadne upozornenia.</p>' + ""
     if perms:
         items.insert(0, ("povolenia", "Povolenia", perms, "ok" if has_permissions(r, cfg) else "off"))
     cal = calendar_html(ident, raw, r, admin_view)
@@ -559,8 +566,8 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
         bad = error_tab(errors)
         items = [(k, t, b, "err" if k == bad else badge) for k, t, b, badge in items]
         active = bad
-    active = active or ("terminy" if subscribed else "odbery" if shown or not perms else "povolenia")
-    return f"""{summary_html(cfg, r)}
+    active = active or ("terminy" if subscribed else "odbery" if shown else "povolenia" if perms else "kontakt")
+    return f"""{summary_html(cfg, r)}{note}
 <form method="post" action="/save" data-guard>
 {hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}{hidden("admin_view", "1" if admin_view else "")}
 {tabs("page", items, active)}
@@ -670,7 +677,8 @@ def recipient_from_form(form, old, cfg, admin_view, admin=False):
     """Return the recipient from the form.
 
     - admin_view: an admin edits another user, the permission checkboxes set recipients[].allowed.
-    - admin without admin_view: an admin edits the own record, the subscribed features become allowed.
+    - admin without admin_view: the own record of an admin works like the record of every user.
+    - The form shows and parses only the allowed modules and features, also for an admin.
     """
     r = dict(old)
     r["email"] = form.get("email", "").strip()
@@ -682,7 +690,7 @@ def recipient_from_form(form, old, cfg, admin_view, admin=False):
             r.pop("username")
         r["allowed"] = allowed_from_form(form, cfg)
     subs = json.loads(json.dumps(old.get("subscriptions") or {}))
-    for key, m, feats in visible_modules(cfg, old, admin and not admin_view):
+    for key, m, feats in visible_modules(cfg, old, False):
         sub = m.form_parse(form, subs.get(key), cfg, prefix(key), feats)
         if sub is None:
             subs.pop(key, None)
@@ -691,14 +699,6 @@ def recipient_from_form(form, old, cfg, admin_view, admin=False):
     r["subscriptions"] = subs
     if admin_view:
         drop_unallowed(r, cfg)  # a feature without permission is not shown, so its subscription goes
-    if admin and not admin_view:
-        allowed = {k: list(v) for k, v in (old.get("allowed") or {}).items()}
-        for key, sub in subs.items():
-            if key in MODULES and MODULES[key].features(cfg["modules"][key]):
-                allowed[key] = sorted(set(allowed.get(key, [])) | set(sub))
-            elif key in MODULES:
-                allowed.setdefault(key, [])
-        r["allowed"] = allowed
     return r
 
 
