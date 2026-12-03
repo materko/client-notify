@@ -557,12 +557,15 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
         items = [(k, t, b, "err" if k == bad else badge) for k, t, b, badge in items]
         active = bad
     active = active or ("terminy" if subscribed else "odbery" if shown or not perms else "povolenia")
+    test_button = ('<button type="submit" class="secondary" formaction="/test-mail" '
+                   'title="Pošle test zapnutými spôsobmi upozornenia (e-mail, mobil)">Otestovať upozornenia</button>'
+                   if test_channels(r) else "")
     return f"""{summary_html(cfg, r)}
 <form method="post" action="/save" data-guard>
 {hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}{hidden("admin_view", "1" if admin_view else "")}
 {tabs("page", items, active)}
 <div class="actions"><button type="submit">Uložiť</button>
-<button type="submit" class="secondary" formaction="/test-mail">Testovací e-mail</button></div>
+{test_button}</div>
 </form>{calendar_form(ident, r, admin_view) if cal else ""}{push_form(ident, r, admin_view) if mobile else ""}"""
 
 
@@ -574,15 +577,34 @@ def error_tab(errors):
     return "kontakt"
 
 
-def channels_used(r):
-    """Return the labels of the channels in all subscriptions of the recipient."""
+def channel_codes(r):
+    """Return the set of channels in the subscriptions of the recipient that have at least one type."""
     used = set()
-    for sub in (r.get("subscriptions") or {}).values():
+    for sub in ((r or {}).get("subscriptions") or {}).values():
         subs = sub.values() if isinstance(sub, dict) and "types" not in sub else [sub]
         for x in subs:
             if isinstance(x, dict) and x.get("types"):
                 used |= set(core.channels_of(x))
+    return used
+
+
+def channels_used(r):
+    """Return the labels of the channels in all subscriptions of the recipient."""
+    used = channel_codes(r)
     return [label for c, label in core.CHANNELS.items() if c in used]
+
+
+def test_channels(r):
+    """Return the channels the test button uses: e-mail and mobile, by the subscriptions of the recipient.
+
+    - Without a subscription the test is an e-mail, so the user can check the address.
+    - The invite channel goes by e-mail, so it gets the test e-mail too.
+    - The calendar link has nothing to send.
+    """
+    used = channel_codes(r)
+    if not used:
+        return ["email"]
+    return [c for c, need in (("email", {"email", "invite"}), ("push", {"push"})) if used & need]
 
 
 def pill(text, color):
@@ -765,8 +787,7 @@ def save_recipient(ident, form, test_only=False):
             raise Response("400 Bad Request", page(ident, title, body, errors=errors))
         back = with_tab(f"/admin/user?id={r['id']}" if admin_view else "/", form.get("tab_page"))
         if test_only:
-            send_test_mail(raw, r)
-            redirect(back, f"Testovací e-mail odišiel na {r['email']}. Nastavenia sa neuložili.")
+            redirect(back, send_test(raw, r) + " Nastavenia sa neuložili.")
         if uses_calendar(r) and not r.get("calendar_token"):
             r["calendar_token"] = new_calendar_token()
         if uses_push(r) and not r.get("push_topic"):
@@ -821,6 +842,30 @@ def push_action(ident, form, test=False):
         raise Response("502 Bad Gateway", f"Odoslanie zlyhalo: {e}")
     log.info("push %s by=%s id=%s", "test" if test else "guide", ident.user, r["id"])
     redirect(back, "Skúšobná notifikácia odišla." if test else f"Návod odišiel na {r['email']}.")
+
+
+def send_test(raw, r):
+    """Send a test through every channel of test_channels(r). Return the message for the page."""
+    chans = test_channels(r)
+    if not chans:
+        raise Response("400 Bad Request", "Zapnutý spôsob upozornenia nemá čo otestovať (kalendár sa obnovuje sám).")
+    done = []
+    if "email" in chans:
+        send_test_mail(raw, r)
+        done.append(f"Testovací e-mail odišiel na {r['email']}.")
+    if "push" in chans:
+        if not r.get("push_topic"):
+            done.append("Mobil: najprv uložte nastavenia, potom dostanete tému pre aplikáciu ntfy.")
+        else:
+            cfg = resolved(raw)
+            try:
+                core.Pusher(cfg).send(r["push_topic"], f"{APP_TITLE}: skúšobná notifikácia",
+                                      "Upozornenia do mobilu fungujú.", click=cfg.get("web_url") or "")
+            except Exception as e:
+                log.error("test push for id=%s failed: %s", r.get("id"), e)
+                raise Response("502 Bad Gateway", f"Notifikáciu do mobilu sa nepodarilo odoslať: {e}")
+            done.append("Skúšobná notifikácia odišla do mobilu.")
+    return " ".join(done)
 
 
 def send_test_mail(raw, r):
