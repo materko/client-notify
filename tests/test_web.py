@@ -1034,6 +1034,38 @@ class AdminUsersTests(WebTestCase):
         self.assertEqual(status, "404 Not Found")
 
 
+class AddUserDetailsTests(WebTestCase):
+    def test_add_user_details_is_open_when_there_are_no_recipients(self):
+        status, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertIn('<details class="add" open>', body)
+
+    def test_add_user_details_is_closed_when_recipients_exist(self):
+        self.write_raw_config({"recipients": [
+            {"id": "j", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
+        status, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertIn('<details class="add">', body)
+        self.assertNotIn('<details class="add" open>', body)
+
+    def test_add_user_form_appears_before_the_users_table(self):
+        self.write_raw_config({"recipients": [
+            {"id": "j", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
+        _, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertLess(body.index('action="/admin/users/add"'), body.index('<div class="table-wrap">'))
+
+    def test_add_user_submit_button_sits_in_add_act_not_actions(self):
+        _, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        form_start = body.index('action="/admin/users/add"')
+        form_html = body[form_start:body.index("</details>", form_start)]
+        self.assertIn('<div class="add-act"><button type="submit">Pridať</button></div>', form_html)
+        self.assertNotIn('class="actions"', form_html)
+
+    def test_css_has_rules_for_the_add_details_and_its_action_bar(self):
+        self.assertIn("details.add", self.web.CSS)
+        self.assertIn(".add-act", self.web.CSS)
+
+
 # -------------------------------------------------------------- admin settings
 
 class AdminSettingsTests(WebTestCase):
