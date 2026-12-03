@@ -1,11 +1,14 @@
 """
 - This file holds HTML helpers for the web UI and for the forms of the modules.
 - reminder_rows and parse_reminders give every module the same reminder table.
+- mail_html gives every mail to a user the same HTML frame as the waste reminder.
 """
 
 import html
 
 MAX_REMINDERS = 4
+MAIL_GREEN = "#166534"
+MAIL_TEXT = "font-size:16px;line-height:1.5;"
 
 
 def esc(v):
@@ -96,3 +99,50 @@ def number_field(form, name, lo, hi, label, errors):
     except ValueError:
         errors.append(f"{label}: zadajte číslo od {lo} do {hi}")
         return None
+
+
+# ------------------------------------------------------------------ mail ---
+
+def mail_p(text, style=""):
+    """Return one escaped paragraph for mail_html."""
+    return f'<p style="margin:0 0 14px;{style}">{esc(text)}</p>'
+
+
+def mail_note(inner_html):
+    """Return a green note box for mail_html (the argument is HTML)."""
+    return ('<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+            'style="background:#f0fdf4;border-radius:10px;margin:4px 0 14px;"><tr>'
+            f'<td style="padding:14px 16px;font-size:15px;line-height:1.5;color:#14532d;">{inner_html}</td></tr></table>')
+
+
+def mail_html(title, body_html, kicker="", preheader="", button=None, footer=""):
+    """Return an HTML mail with the frame of the waste reminder.
+
+    - body_html is HTML, build it with mail_p, mail_note and esc.
+    - button is (label, url) or None, footer is plain text.
+    """
+    btn = ""
+    if button and button[1]:
+        btn = (f'<tr><td align="center" style="padding:10px 28px 26px;"><a href="{esc(button[1])}" '
+               f'style="display:inline-block;background:{MAIL_GREEN};color:#ffffff;text-decoration:none;'
+               f'font-size:15px;font-weight:600;padding:12px 22px;border-radius:8px;">{esc(button[0])}</a></td></tr>')
+    foot = (f'<tr><td style="padding:16px 28px 22px;border-top:1px solid #e5e7eb;font-size:12px;line-height:1.6;'
+            f'color:#6b7280;">{esc(footer)}</td></tr>' if footer else "")
+    kick = (f'<div style="font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:#bbf7d0;">{esc(kicker)}</div>'
+            if kicker else "")
+    return f"""<!DOCTYPE html>
+<html lang="sk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>{esc(title)}</title></head>
+<body style="margin:0;padding:0;background:#f1f5f4;">
+<div style="display:none;max-height:0;overflow:hidden;">{esc(preheader)}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f1f5f4;">
+<tr><td align="center" style="padding:24px 12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:14px;overflow:hidden;font-family:Segoe UI,Helvetica,Arial,sans-serif;color:#1f2937;">
+<tr><td style="background:{MAIL_GREEN};padding:22px 28px;">{kick}
+<div style="font-size:26px;font-weight:700;color:#ffffff;margin-top:6px;">{esc(title)}</div>
+</td></tr>
+<tr><td style="padding:24px 28px 8px;{MAIL_TEXT}">{body_html}</td></tr>
+{btn}
+{foot}
+</table></td></tr></table>
+</body></html>"""

@@ -49,11 +49,12 @@ class WebTestCase(unittest.TestCase):
         self.web = reload_web(NOTIFIER_CONFIG=self.config_path, NOTIFIER_ADMIN_GROUP="admins",
                               NOTIFIER_USER_GROUP="")
         self.sent = []
+        self.sent_html = []  # the html argument of every sent mail
         # core.Mailer.send is replaced by a plain Mock on the class: accessing it through an
         # instance does not bind self (Mock is not a descriptor), so the side effect takes
-        # only the call's own arguments (to, subject, body), not self.
+        # only the call's own arguments (to, subject, body, html), not self.
         patcher = mock.patch.object(core.Mailer, "send",
-                                    side_effect=lambda to, s, b: self.sent.append((to, s, b)))
+                                    side_effect=lambda to, s, b, html=None: (self.sent.append((to, s, b)), self.sent_html.append(html)))
         self.send_mock = patcher.start()
         self.addCleanup(patcher.stop)
 

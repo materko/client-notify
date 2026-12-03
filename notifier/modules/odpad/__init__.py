@@ -28,7 +28,8 @@ import urllib.parse
 
 from ... import core
 from ...core import fmt_date, when_words
-from ...ui import checkbox, esc, number_field, options, parse_reminders, reminder_rows, tabs
+from ...ui import (checkbox, esc, mail_html, mail_note, number_field, options, parse_reminders,
+                   reminder_rows, tabs)
 
 log = logging.getLogger("notifier.odpad")
 
@@ -699,6 +700,25 @@ def describe_change(old, new):
     return lines
 
 
+def change_html(obec_title, url, changes, web_url=""):
+    """Return the HTML version of the mail to the users about a changed PDF calendar."""
+    items = ""
+    for line in changes:
+        label, _, link = line.strip().partition(":")
+        link = link.strip()
+        name = urllib.parse.unquote(link.rstrip("/").rsplit("/", 1)[-1]) or link
+        items += (f'<li style="margin:0 0 6px;">{esc(label.lstrip("+-* "))}: '
+                  f'<a href="{esc(link)}" style="color:{HTML_GREEN};">{esc(name)}</a></li>')
+    body = (f'<p style="margin:0 0 14px;">Dobrý deň,<br>obec {esc(obec_title)} zmenila odpadový kalendár na svojej stránke.</p>'
+            + (f'<ul style="margin:0 0 14px;padding-left:20px;font-size:15px;">{items}</ul>' if items else "")
+            + mail_note("<strong>Pripomienky upravíme podľa nového kalendára.</strong> "
+                        "Do tej doby si termíny overte na stránke obce."))
+    footer = "Tento e-mail posiela " + core.APP_NAME + " všetkým s odberom vývozu odpadu tejto obce."
+    return mail_html("Obec zmenila odpadový kalendár", body, kicker=f"Vývoz odpadu · {obec_title}",
+                     preheader=f"Obec {obec_title} zmenila odpadový kalendár.",
+                     button=("Odpadový kalendár obce", url), footer=footer)
+
+
 def check_page(ctx, force=False):
     """Compare the PDF calendars every page_check.interval_hours hours. Return False on failure."""
     pc, state, now = ctx.settings["page_check"], ctx.state, ctx.now
@@ -744,7 +764,8 @@ def check_page(ctx, force=False):
             if to == ctx.admin_email:
                 ctx.admin_mail("Odpad: zmena odpadového kalendára", admin_body)
             else:
-                ctx.mailer.send(to, f"Zmena odpadového kalendára obce {obec.title}", user_body)
+                ctx.mailer.send(to, f"Zmena odpadového kalendára obce {obec.title}", user_body,
+                                html=change_html(obec.title, url, changes))
         except Exception as e:
             ok = False
             log.error("change mail to %s failed: %s", to, e)

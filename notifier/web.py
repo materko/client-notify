@@ -30,7 +30,7 @@ from zoneinfo import ZoneInfo
 
 from . import core, ics, invites
 from .modules import MODULES
-from .ui import checkbox, esc, hidden, number_field, options, tabs
+from .ui import checkbox, esc, hidden, mail_html, mail_note, mail_p, number_field, options, tabs
 
 CONFIG = os.environ.get("NOTIFIER_CONFIG", "/data/config.json")
 ADMIN_GROUP = os.environ.get("NOTIFIER_ADMIN_GROUP", "admins")
@@ -252,6 +252,28 @@ def push_guide(cfg, r):
              f"Alebo otvorte v mobile odkaz: {server}/{r['push_topic']}", "",
              "Téma je tajná. Kto ju pozná, dostáva vaše upozornenia. Tento e-mail nikomu nepreposielajte."]
     return f"{APP_TITLE} – upozornenia do mobilu", "\n".join(lines)
+
+
+def push_guide_html(cfg, r):
+    """Return the HTML version of the guide mail of push_guide()."""
+    server = cfg["ntfy"]["server"]
+    url = f"{server}/{r['push_topic']}"
+    apps = "<br>".join(f'<a href="{esc(u)}" style="color:#166534;">{esc(t)}</a>' for t, u in NTFY_APPS)
+    srv = ("Server ostáva predvolený, netreba ho meniť." if server == core.NTFY_SERVER else
+           f"V aplikácii zapnite <i>Use another server</i> a zadajte {esc(server)}.")
+    body = (f"<p style=\"margin:0 0 14px;\">Dobrý deň{', ' + esc(r['name']) if r.get('name') else ''},<br>"
+            f"upozornenia z aplikácie {esc(APP_TITLE)} môžu chodiť do mobilu cez aplikáciu ntfy.</p>"
+            f'<p style="margin:0 0 6px;font-weight:700;">1. Nainštalujte aplikáciu ntfy</p><p style="margin:0 0 14px;">{apps}</p>'
+            '<p style="margin:0 0 6px;font-weight:700;">2. V aplikácii stlačte + a zadajte tému</p>'
+            '<p style="margin:0 0 6px;"><span style="display:inline-block;font-family:Consolas,monospace;font-size:15px;'
+            f'background:#f1f5f4;border:1px solid #e5e7eb;border-radius:6px;padding:8px 10px;">{esc(r["push_topic"])}</span></p>'
+            f'<p style="margin:0 0 14px;font-size:14px;color:#6b7280;">{srv}</p>'
+            + mail_note("<strong>Téma je tajná.</strong> Kto ju pozná, dostáva vaše upozornenia. "
+                        "Tento e-mail nikomu nepreposielajte."))
+    return mail_html("Upozornenia do mobilu", body, kicker=APP_TITLE,
+                     preheader="Ako nastaviť aplikáciu ntfy pre upozornenia do mobilu.",
+                     button=("Otvoriť tému v mobile", url),
+                     footer=f"Tento e-mail ste si vyžiadali v nastaveniach aplikácie {APP_TITLE}.")
 
 
 def push_html(ident, raw, r, admin_view):
@@ -869,7 +891,7 @@ def push_action(ident, form, test=False):
             if not cfg["smtp"].get("host") or not cfg["smtp"].get("from"):
                 raise Response("400 Bad Request", "SMTP ešte nie je nastavené. Požiadajte admina.")
             subject, body = push_guide(cfg, r)
-            core.Mailer(cfg).send(r["email"], subject, body)
+            core.Mailer(cfg).send(r["email"], subject, body, html=push_guide_html(cfg, r))
     except Response:
         raise
     except Exception as e:
@@ -879,15 +901,36 @@ def push_action(ident, form, test=False):
     redirect(back, "Skúšobná notifikácia odišla." if test else f"Návod odišiel na {r['email']}.")
 
 
+def test_mail_html(cfg, r, rows):
+    """Return the HTML version of the test mail with the dates of the next 14 days."""
+    items = "".join(
+        '<tr><td style="padding:8px 0;border-bottom:1px solid #e5e7eb;font-size:15px;white-space:nowrap;width:1%;'
+        f'vertical-align:top;font-weight:600;">{esc(core.fmt_date(d))}</td>'
+        f'<td style="padding:8px 0 8px 14px;border-bottom:1px solid #e5e7eb;font-size:15px;">{esc(label)}'
+        f'<br><span style="font-size:13px;color:#6b7280;">{esc(title)}</span></td></tr>'
+        for d, title, label, _ in rows)
+    dates = (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 14px;">{items}</table>'
+             if items else mail_p("Na najbližších 14 dní nemáte žiadny termín.", "color:#6b7280;"))
+    name = r.get("name")
+    body = (f'<p style="margin:0 0 14px;">Dobrý deň{", " + esc(name) if name else ""},<br>'
+            f"e-maily z aplikácie {esc(APP_TITLE)} k vám chodia.</p>"
+            + mail_note("<strong>Test prebehol.</strong> Nastavenia sa nezmenili.")
+            + '<p style="margin:0 0 6px;font-weight:700;">Termíny na najbližších 14 dní</p>' + dates)
+    return mail_html("Testovací e-mail", body, kicker=APP_TITLE, preheader="E-maily z aplikácie k vám chodia.",
+                     button=("Otvoriť nastavenia", cfg.get("web_url") or ""),
+                     footer=f"Tento e-mail ste si poslali z nastavení aplikácie {APP_TITLE}.")
+
+
 def send_test_mail(raw, r):
     cfg = resolved(raw)
     if not cfg["smtp"].get("host") or not cfg["smtp"].get("from"):
         raise Response("400 Bad Request", "SMTP ešte nie je nastavené. Požiadajte admina.")
-    lines = [f"  {core.fmt_date(d)}: {title} – {label}" for d, title, label, _ in upcoming_rows(cfg, r, 14)]
+    rows = upcoming_rows(cfg, r, 14)
+    lines = [f"  {core.fmt_date(d)}: {title} – {label}" for d, title, label, _ in rows]
     body = (f"Toto je testovací e-mail z aplikácie {APP_TITLE}.\n\n"
             "Termíny na najbližších 14 dní:\n" + ("\n".join(lines) or "  žiadne"))
     try:
-        core.Mailer(cfg).send(r["email"], f"{APP_TITLE} – testovací e-mail", body)
+        core.Mailer(cfg).send(r["email"], f"{APP_TITLE} – testovací e-mail", body, html=test_mail_html(cfg, r, rows))
     except Exception as e:
         log.error("test mail to %s failed: %s", r["email"], e)
         raise Response("502 Bad Gateway", f"E-mail sa nepodarilo odoslať: {e}")
