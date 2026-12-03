@@ -12,6 +12,7 @@
 
 import datetime as dt
 import os
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -854,6 +855,13 @@ class DueRemindersTests(unittest.TestCase):
         ctx.state["sent"][key] = ctx.now.isoformat()
         self.assertEqual(odpad.due_reminders(ctx, self.cal, sched), {})
 
+    def test_calendar_only_subscriber_gets_no_reminder_mail(self):
+        """due_reminders() goes over ctx.email_subscribers, not ctx.subscribers."""
+        sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["calendar"]}
+        ctx = self._ctx(dt.datetime(2026, 12, 9, 18, 5, tzinfo=TZ), sub)
+        sched = odpad.load_schedule(ctx.settings)
+        self.assertEqual(odpad.due_reminders(ctx, self.cal, sched), {})
+
 
 # --------------------------------------------------------------------- page
 
@@ -944,6 +952,19 @@ class CheckPageTests(unittest.TestCase):
         self.assertTrue(ok)
         recipients = {m[0] for m in ctx.mailer.sent}
         self.assertEqual(recipients, {"admin@example.com", "jan@example.com"})
+
+    def test_calendar_only_subscriber_gets_no_change_mail(self):
+        """check_page() mails only ctx.email_subscribers, not calendar-only subscribers."""
+        cfg = make_cfg(self.tmp.name)
+        add_recipient(cfg, "jan@example.com", {"types": ["bio"], "channels": ["calendar"]})
+        ctx = make_ctx(cfg, {}, dt.datetime(2026, 12, 1, tzinfo=TZ), FakeMailer())
+        with mock.patch("notifier.modules.odpad.core.http_get", side_effect=fake_http_get(b"v1")):
+            odpad.check_page(ctx, force=True)
+        with mock.patch("notifier.modules.odpad.core.http_get", side_effect=fake_http_get(b"v2")):
+            ok = odpad.check_page(ctx, force=True)
+        self.assertTrue(ok)
+        recipients = {m[0] for m in ctx.mailer.sent}
+        self.assertEqual(recipients, {"admin@example.com"})  # jan is calendar-only: no mail
 
     def test_admin_mail_subject_names_the_municipality(self):
         ctx = self._ctx()
@@ -1141,6 +1162,21 @@ class CheckMissedTests(unittest.TestCase):
         self.assertEqual(missed, 1)
         self.assertIn(odpad.NO_RUN_REASON, mailer.sent[0][2])
 
+    def test_calendar_only_subscriber_is_never_reported_as_missed(self):
+        """check_missed() goes over ctx.email_subscribers, not ctx.subscribers."""
+        cfg = self._cfg_with_sub("eva@example.com",
+                                  {"types": ["plast"], "reminders": [{"days_before": 1, "at": "18:00"}],
+                                   "channels": ["calendar"]})
+        mailer = FakeMailer()
+        state = {}
+        sched = odpad.load_schedule(cfg["modules"]["odpad"]["features"]["chorvatsky_grob"])
+        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 1, 10, 0, tzinfo=TZ), mailer)
+        odpad.check_missed(ctx, self.cal, sched)
+        ctx = make_ctx(cfg, state, dt.datetime(2026, 12, 20, 9, 0, tzinfo=TZ), mailer)
+        missed = odpad.check_missed(ctx, self.cal, sched)
+        self.assertEqual(missed, 0)
+        self.assertEqual(mailer.sent, [])
+
     def test_missed_report_mentions_recipient_and_collection_time(self):
         cfg = self._cfg_with_sub("eva@example.com",
                                   {"types": ["plast"], "reminders": [{"days_before": 1, "at": "18:00"}],
@@ -1193,6 +1229,22 @@ class FeatureContextTests(unittest.TestCase):
         ])
         fctx = odpad.FeatureContext(base, "chorvatsky_grob")
         self.assertEqual([r["email"] for r, _ in fctx.subscribers], ["a@b.cd"])
+
+    def test_email_subscribers_excludes_calendar_only_subscribers(self):
+        base = self._base([
+            {"id": "a", "email": "a@b.cd", "enabled": True,
+             "subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["email"]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}},
+            {"id": "b", "email": "b@b.cd", "enabled": True,
+             "subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["calendar"]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}},
+            {"id": "c", "email": "c@b.cd", "enabled": True,  # no channels key: defaults to e-mail
+             "subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}},
+        ])
+        fctx = odpad.FeatureContext(base, "chorvatsky_grob")
+        self.assertEqual([r["email"] for r, _ in fctx.subscribers], ["a@b.cd", "b@b.cd", "c@b.cd"])
+        self.assertEqual([r["email"] for r, _ in fctx.email_subscribers], ["a@b.cd", "c@b.cd"])
 
     def test_settings_and_state_are_the_feature_slice(self):
         base = self._base([])
@@ -1315,6 +1367,30 @@ class FeatureSubErrorsTests(unittest.TestCase):
              "collection_at": "05:00"}, self.settings, "who")
         self.assertEqual(errors, [])
 
+    def test_channels_empty_list_is_an_error(self):
+        """feature_sub_errors() delegates channel validation to core.check_channels()."""
+        errors = odpad.feature_sub_errors(
+            {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": []},
+            self.settings, "who")
+        self.assertTrue(any("vyberte aspoň jeden" in e for e in errors))
+
+    def test_channels_unknown_value_is_an_error(self):
+        errors = odpad.feature_sub_errors(
+            {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["sms"]},
+            self.settings, "who")
+        self.assertTrue(any("neznámy spôsob upozornenia" in e for e in errors))
+
+    def test_channels_valid_list_has_no_error(self):
+        errors = odpad.feature_sub_errors(
+            {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}],
+             "channels": ["email", "calendar"]}, self.settings, "who")
+        self.assertEqual(errors, [])
+
+    def test_missing_channels_key_has_no_error(self):
+        errors = odpad.feature_sub_errors(
+            {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]}, self.settings, "who")
+        self.assertEqual(errors, [])
+
     def test_reminders_by_type_unknown_type(self):
         errors = odpad.feature_sub_errors(
             {"types": [], "reminders_by_type": {"nope": [{"days_before": 1, "at": "18:00"}]}},
@@ -1391,8 +1467,47 @@ class FeatureFormHtmlParseTests(unittest.TestCase):
         self.assertIn("m_odpad_chorvatsky_grob_type_bio", html)
         self.assertIn('value="05:00"', html)
 
+    def test_form_html_shows_channel_checkboxes_email_checked_by_default(self):
+        html = odpad.feature_form_html(self.cal, None, "m_odpad_chorvatsky_grob_")
+        self.assertIn('name="m_odpad_chorvatsky_grob_ch_email"', html)
+        self.assertIn('name="m_odpad_chorvatsky_grob_ch_calendar"', html)
+        email_box = re.search(r'<label><input type="checkbox" name="m_odpad_chorvatsky_grob_ch_email"[^>]*>',
+                              html).group()
+        calendar_box = re.search(
+            r'<label><input type="checkbox" name="m_odpad_chorvatsky_grob_ch_calendar"[^>]*>', html).group()
+        self.assertIn("checked", email_box)  # a new subscription defaults to e-mail only
+        self.assertNotIn("checked", calendar_box)
+
+    def test_form_html_shows_the_calendar_channel_checked_when_subscribed(self):
+        sub = {"types": ["bio"], "channels": ["calendar"]}
+        html = odpad.feature_form_html(self.cal, sub, "m_odpad_chorvatsky_grob_")
+        calendar_box = re.search(
+            r'<label><input type="checkbox" name="m_odpad_chorvatsky_grob_ch_calendar"[^>]*>', html).group()
+        email_box = re.search(r'<label><input type="checkbox" name="m_odpad_chorvatsky_grob_ch_email"[^>]*>',
+                              html).group()
+        self.assertIn("checked", calendar_box)
+        self.assertNotIn("checked", email_box)
+
     def test_form_parse_no_type_checked_returns_none(self):
         self.assertIsNone(odpad.feature_form_parse(self.cal, {}, None, "m_odpad_chorvatsky_grob_"))
+
+    def test_form_parse_stores_the_checked_channels(self):
+        prefix = "m_odpad_chorvatsky_grob_"
+        form = {f"{prefix}type_bio": "on", f"{prefix}ch_calendar": "on"}
+        sub = odpad.feature_form_parse(self.cal, form, None, prefix)
+        self.assertEqual(sub["channels"], ["calendar"])
+
+    def test_form_parse_stores_both_channels_in_core_channels_order(self):
+        prefix = "m_odpad_chorvatsky_grob_"
+        form = {f"{prefix}type_bio": "on", f"{prefix}ch_email": "on", f"{prefix}ch_calendar": "on"}
+        sub = odpad.feature_form_parse(self.cal, form, None, prefix)
+        self.assertEqual(sub["channels"], ["email", "calendar"])
+
+    def test_form_parse_no_channel_checked_gives_empty_list(self):
+        prefix = "m_odpad_chorvatsky_grob_"
+        form = {f"{prefix}type_bio": "on"}
+        sub = odpad.feature_form_parse(self.cal, form, None, prefix)
+        self.assertEqual(sub["channels"], [])
 
     def test_form_parse_builds_subscription(self):
         prefix = "m_odpad_chorvatsky_grob_"
@@ -1450,6 +1565,98 @@ class FeatureSettingsHtmlParseTests(unittest.TestCase):
         odpad.feature_settings_parse({"m_odpad_zohor_pdf_interval_hours": "999"}, settings,
                                      "m_odpad_zohor_", "Zohor", errors)
         self.assertTrue(any("Zohor" in e for e in errors))
+
+
+class FeatureCalendarEventsTests(unittest.TestCase):
+    """feature_calendar_events() builds the ICS events of one municipality subscription.
+
+    - MIN_CAL_FILE (2026): bio -> 2026-12-10, ku -> 2026-12-04, plast -> 2026-12-11,
+      papier -> 2026-12-18; the chgrob F52 ZKO weekday (Thursday) falls on 2026-12-10 too.
+    """
+
+    def setUp(self):
+        self.settings = {"calendar_file": MIN_CAL_FILE, "sheets": {"enabled": False},
+                         "page_check": {"url": "https://example.invalid/kalendar"}}
+        self.now = dt.datetime(2026, 12, 1, tzinfo=TZ)
+
+    def test_no_events_without_the_calendar_channel(self):
+        sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]}  # default: e-mail only
+        self.assertEqual(odpad.feature_calendar_events(self.settings, sub, self.now), [])
+
+    def test_no_events_without_types(self):
+        sub = {"types": [], "channels": ["calendar"]}
+        self.assertEqual(odpad.feature_calendar_events(self.settings, sub, self.now), [])
+
+    def test_no_events_when_the_subscription_has_errors(self):
+        sub = {"types": ["zko"], "channels": ["calendar"]}  # zko without an area: invalid
+        self.assertEqual(odpad.feature_calendar_events(self.settings, sub, self.now), [])
+
+    def test_one_event_per_reminder_row_and_collection_date(self):
+        sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["calendar"]}
+        events = odpad.feature_calendar_events(self.settings, sub, self.now)
+        self.assertEqual(len(events), 1)
+        ev = events[0]
+        self.assertEqual(ev["uid"], "odpad-chorvatsky_grob-2026-12-10-1-0")
+        self.assertEqual(ev["start"], dt.datetime(2026, 12, 9, 18, 0, tzinfo=TZ))
+        self.assertEqual(ev["minutes"], 1)
+        self.assertEqual(ev["summary"], "Vývoz odpadu zajtra (Chorvátsky Grob): BIO")
+        self.assertIn("Vývoz začína o 05:00.", ev["description"])
+        self.assertEqual(ev["url"], "https://example.invalid/kalendar")
+
+    def test_two_reminder_rows_give_two_events(self):
+        sub = {"types": ["bio"], "channels": ["calendar"],
+               "reminders": [{"days_before": 1, "at": "18:00"}, {"days_before": 2, "at": "08:00"}]}
+        events = odpad.feature_calendar_events(self.settings, sub, self.now)
+        self.assertEqual({e["uid"] for e in events},
+                         {"odpad-chorvatsky_grob-2026-12-10-1-0", "odpad-chorvatsky_grob-2026-12-10-2-0"})
+
+    def test_types_with_the_same_date_and_time_share_one_event(self):
+        """2026-12-10 is both a chgrob F52 ZKO Thursday and the fixture's bio date."""
+        sub = {"types": ["zko", "bio"], "zko": {"area": "chgrob", "frequency": "F52"},
+               "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["calendar"]}
+        events = odpad.feature_calendar_events(self.settings, sub, self.now)
+        shared = [e for e in events if e["uid"] == "odpad-chorvatsky_grob-2026-12-10-1-0"]
+        self.assertEqual(len(shared), 1)
+        self.assertIn("BIO", shared[0]["summary"])
+        self.assertIn("ZKO", shared[0]["summary"])
+
+    def test_uid_stays_the_same_when_only_the_reminder_time_changes(self):
+        sub1 = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["calendar"]}
+        sub2 = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "08:00"}], "channels": ["calendar"]}
+        ev1 = odpad.feature_calendar_events(self.settings, sub1, self.now)[0]
+        ev2 = odpad.feature_calendar_events(self.settings, sub2, self.now)[0]
+        self.assertEqual(ev1["uid"], ev2["uid"])
+        self.assertNotEqual(ev1["start"], ev2["start"])  # the calendar application moves the event
+
+    def test_uid_changes_when_the_collection_date_changes(self):
+        sub_bio = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["calendar"]}
+        sub_ku = {"types": ["ku"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["calendar"]}
+        ev_bio = odpad.feature_calendar_events(self.settings, sub_bio, self.now)[0]
+        ev_ku = odpad.feature_calendar_events(self.settings, sub_ku, self.now)[0]
+        self.assertNotEqual(ev_bio["uid"], ev_ku["uid"])
+
+    def test_summary_says_vyvoz_for_a_collection_type(self):
+        sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["calendar"]}
+        ev = odpad.feature_calendar_events(self.settings, sub, self.now)[0]
+        self.assertTrue(ev["summary"].startswith("Vývoz odpadu"))
+
+    def test_summary_says_pripomienka_for_a_non_collection_type(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache_file = os.path.join(d, "cache.json")
+            core.save_json(cache_file, {"tables": {"2026|chgrob": {
+                "url": "x", "csv": read_fixture("sheet_chgrob_2026_v1.csv")}}})
+            settings = dict(self.settings, sheets={"enabled": True, "cache_file": cache_file})
+            sub = {"types": ["seko"], "zko": {"area": "chgrob"}, "channels": ["calendar"],
+                   "reminders": [{"days_before": 1, "at": "08:00"}]}
+            events = odpad.feature_calendar_events(settings, sub, self.now)
+        self.assertTrue(events)
+        self.assertTrue(all(e["summary"].startswith("Pripomienka") for e in events))
+
+    def test_disabled_obec_is_handled_at_the_module_level_not_here(self):
+        # feature_calendar_events() itself has no "enabled" notion: that filter lives in
+        # odpad.Module.calendar_events() (see ModuleCalendarEventsTests).
+        sub = {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}], "channels": ["calendar"]}
+        self.assertTrue(odpad.feature_calendar_events(self.settings, sub, self.now))
 
 
 class FeatureStatusRowsTests(unittest.TestCase):
@@ -1625,8 +1832,12 @@ class ModuleSummaryTests(unittest.TestCase):
         module = odpad.Module()
         sub = {"chorvatsky_grob": {"types": ["bio", "plast"]}, "zohor": {"types": ["zko"]}}
         summary = module.summary(sub)
-        self.assertIn("Chorvátsky Grob (bio, plast)", summary)
-        self.assertIn("Zohor (zko)", summary)
+        self.assertIn("Chorvátsky Grob (bio, plast; e-mail)", summary)
+        self.assertIn("Zohor (zko; e-mail)", summary)
+
+    def test_summary_shows_the_calendar_channel(self):
+        sub = {"zohor": {"types": ["plast"], "channels": ["email", "calendar"]}}
+        self.assertEqual(odpad.Module().summary(sub), "Odpad: Zohor (plast; e-mail, kalendár)")
 
     def test_summary_of_empty_subscription(self):
         self.assertEqual(odpad.Module().summary(None), "Odpad: ")
@@ -1690,6 +1901,50 @@ class ModuleUpcomingTests(unittest.TestCase):
             cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]["enabled"] = False
             sub = {"chorvatsky_grob": {"types": ["bio"], "reminders": [{"days_before": 1, "at": "18:00"}]}}
             self.assertEqual(module.upcoming(cfg, sub, dt.date(2026, 12, 1), 60), [])
+
+
+class ModuleCalendarEventsTests(unittest.TestCase):
+    def test_calendar_events_for_the_subscribed_obec(self):
+        module = odpad.Module()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            sub = {"chorvatsky_grob": {"types": ["bio"], "channels": ["calendar"],
+                                       "reminders": [{"days_before": 1, "at": "18:00"}]}}
+            events = module.calendar_events(cfg, sub, dt.datetime(2026, 12, 1, tzinfo=TZ))
+            self.assertEqual(len(events), 1)
+
+    def test_calendar_events_empty_without_the_calendar_channel(self):
+        module = odpad.Module()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            sub = {"chorvatsky_grob": {"types": ["bio"],
+                                       "reminders": [{"days_before": 1, "at": "18:00"}]}}
+            self.assertEqual(module.calendar_events(cfg, sub, dt.datetime(2026, 12, 1, tzinfo=TZ)), [])
+
+    def test_calendar_events_respects_the_features_filter(self):
+        module = odpad.Module()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            sub = {"chorvatsky_grob": {"types": ["bio"], "channels": ["calendar"],
+                                       "reminders": [{"days_before": 1, "at": "18:00"}]}}
+            now = dt.datetime(2026, 12, 1, tzinfo=TZ)
+            self.assertEqual(module.calendar_events(cfg, sub, now, features=["zohor"]), [])
+            self.assertEqual(len(module.calendar_events(cfg, sub, now, features=["chorvatsky_grob"])), 1)
+
+    def test_calendar_events_skips_a_disabled_obec(self):
+        module = odpad.Module()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]["enabled"] = False
+            sub = {"chorvatsky_grob": {"types": ["bio"], "channels": ["calendar"],
+                                       "reminders": [{"days_before": 1, "at": "18:00"}]}}
+            self.assertEqual(module.calendar_events(cfg, sub, dt.datetime(2026, 12, 1, tzinfo=TZ)), [])
+
+    def test_calendar_events_skips_an_obec_not_in_the_subscription(self):
+        module = odpad.Module()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = make_cfg(d)
+            self.assertEqual(module.calendar_events(cfg, None, dt.datetime(2026, 12, 1, tzinfo=TZ)), [])
 
 
 class ModuleRunIntegrationTests(unittest.TestCase):
@@ -1756,6 +2011,22 @@ class ModuleRunIntegrationTests(unittest.TestCase):
         ok, notes = odpad.Module().run(ctx)
         self.assertTrue(ok)
         self.assertEqual(set(notes), {"chorvatsky_grob: no subscribers", "zohor: no subscribers"})
+
+    def test_run_still_runs_the_obec_for_a_calendar_only_subscriber(self):
+        """A calendar-only subscriber sends no reminder mail, but still counts as a
+        subscriber: Module.run() does not skip the obec as "no subscribers", and the
+        obec's tables are still refreshed."""
+        cfg = self._cfg()  # sheets disabled, to keep this test independent of network access
+        add_recipient(cfg, "jan@example.com", {"types": ["bio"],
+                                                "reminders": [{"days_before": 1, "at": "18:00"}],
+                                                "channels": ["calendar"]})
+        mailer = FakeMailer()
+        ctx = make_base_ctx(cfg, {}, dt.datetime(2026, 12, 1, 10, 0, tzinfo=TZ), mailer)
+        ok, notes = odpad.Module().run(ctx)
+        self.assertTrue(ok)
+        self.assertNotIn("chorvatsky_grob: no subscribers", notes)
+        self.assertIn("chorvatsky_grob: tables off", notes)  # refresh_tables() ran (obec was not skipped)
+        self.assertEqual(mailer.sent, [])  # no reminder mail for the calendar-only subscriber
 
     def test_run_skips_a_disabled_obec_without_a_note(self):
         cfg = self._cfg()

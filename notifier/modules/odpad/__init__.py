@@ -505,7 +505,7 @@ def due_reminders(ctx, cal, schedule):
     sent = ctx.state.setdefault("sent", {})
     years = [ctx.today.year, ctx.today.year + 1]
     result = {}
-    for r, sub in ctx.subscribers:
+    for r, sub in ctx.email_subscribers:
         for wtype in sub.get("types", []):
             rems = sub_reminders(sub, wtype)
             max_before = max(int(x["days_before"]) for x in rems)
@@ -720,7 +720,7 @@ def check_page(ctx, force=False):
         "Do tej doby si termíny overte na stránke obce.",
     ])
     ok = True
-    users = sorted({r["email"] for r, _ in ctx.subscribers} - {ctx.admin_email})
+    users = sorted({r["email"] for r, _ in ctx.email_subscribers} - {ctx.admin_email})
     for to in [ctx.admin_email] + users:
         try:
             if to == ctx.admin_email:
@@ -811,7 +811,7 @@ def check_missed(ctx, cal, schedule):
         last_at = dt.datetime.fromisoformat(last)
         sent, errors = state.get("sent", {}), state.get("send_errors", {})
         missed = []
-        for r, sub in ctx.subscribers:
+        for r, sub in ctx.email_subscribers:
             for wtype in sub.get("types", []):
                 rems = sub_reminders(sub, wtype)
                 for year in range(last_at.year, ctx.today.year + 1):
@@ -867,6 +867,7 @@ class FeatureContext:
         self.subscribers = [(r, sub[obec_key]) for r, sub in ctx.subscribers
                             if isinstance(sub, dict) and isinstance(sub.get(obec_key), dict)
                             and obec_key in (((r.get("allowed") or {}).get(Module.key)) or [])]
+        self.email_subscribers = [(r, s) for r, s in self.subscribers if "email" in core.channels_of(s)]
 
     def admin_mail(self, subject, body):
         if subject.startswith("Odpad:"):
@@ -898,6 +899,7 @@ def feature_sub_errors(sub, settings, who):
     if "zko" in sub.get("types", []) and z.get("frequency") not in cal["zko"]["frequencies"]:
         errors.append(f"{who}: vyberte frekvenciu zmesového odpadu "
                       f"(zko.frequency: {sorted(cal['zko']['frequencies'])})")
+    core.check_channels(who, sub, errors)
     core.check_reminders(who, sub.get("reminders"), errors)
     for t, rems in (sub.get("reminders_by_type") or {}).items():
         if t not in types:
@@ -991,6 +993,57 @@ def feature_upcoming(settings, sub, today, days):
     return rows
 
 
+CALENDAR_PAST_DAYS = 30
+CALENDAR_DAYS = 400
+
+
+def feature_calendar_events(settings, sub, now):
+    """Return the calendar events of one municipality subscription with the calendar channel.
+
+    - One event of 1 minute for each reminder row and collection date, at the time of the reminder.
+    - The types with the same date and the same reminder time share one event.
+    - uid = municipality, collection date, days before and the order of the time on that day.
+      A new reminder time keeps the uid, so the calendar application moves the event.
+    """
+    if "calendar" not in core.channels_of(sub) or not sub.get("types") or feature_sub_errors(sub, settings, "x"):
+        return []
+    cal = load_calendar(settings)
+    schedule = load_schedule(settings)
+    obec = obec_of(settings)
+    today = now.date()
+    first, last = today - dt.timedelta(days=CALENDAR_PAST_DAYS), today + dt.timedelta(days=CALENDAR_DAYS)
+    groups = {}  # (date, days_before, time) -> [item]
+    for wtype in sub["types"]:
+        rems = sub_reminders(sub, wtype)
+        for year in range(first.year, last.year + 1):
+            for d, detail in schedule.items(sub, wtype, year):
+                if not first <= d <= last:
+                    continue
+                for rem in rems:
+                    key = (d, int(rem["days_before"]), dt.time.fromisoformat(rem.get("at", "18:00")))
+                    groups.setdefault(key, []).append((wtype, type_label(cal, sub, wtype, detail)))
+    deadline_at = collection_time(sub).strftime("%H:%M")
+    events, order = [], {}
+    for (d, before, at) in sorted(groups):
+        n = order[(d, before)] = order.get((d, before), -1) + 1
+        items = sorted(groups[(d, before, at)])
+        start = dt.datetime.combine(d - dt.timedelta(days=before), at, tzinfo=now.tzinfo)
+        names = ", ".join(cal.get("short_names", {}).get(t, t) for t, _ in items)
+        collection = any(t in COLLECTION_TYPES for t, _ in items)
+        word = "Vývoz odpadu" if collection else "Pripomienka"
+        lines = [f"{fmt_date(d)}:", *[f"- {label}" for _, label in items], ""]
+        if collection:
+            lines += [f"Vývoz začína o {deadline_at}. Nádoby vyložte večer pred vývozom.", ""]
+        lines.append(f"Kalendár obce: {page_url_of(settings)}")
+        events.append({
+            "uid": f"odpad-{obec.key}-{d.isoformat()}-{before}-{n}",
+            "start": start, "minutes": 1,
+            "summary": f"{word} {when_words(d, start.date())} ({obec.title}): {names}",
+            "description": "\n".join(lines), "url": page_url_of(settings),
+        })
+    return events
+
+
 def feature_form_html(cal, sub, prefix):
     """Return the inputs of the subscription of one municipality. Every input name starts with prefix."""
     sub = sub or {"types": [], "reminders": [{"days_before": 1, "at": "18:00"}]}
@@ -1007,6 +1060,8 @@ def feature_form_html(cal, sub, prefix):
         area_html = (f'<label>Oblasť<br><select name="{prefix}zko_area">'
                      f'{options(areas, z.get("area", ""))}</select></label>')
         area_note = '<p class="muted">Oblasť určuje aj tabuľku obce, z ktorej idú ostatné termíny.</p>'
+    chosen = core.channels_of(sub)
+    channels = "".join(checkbox(f"{prefix}ch_{c}", label, c in chosen) for c, label in core.CHANNELS.items())
     by_type = ""
     if sub.get("reminders_by_type"):
         by_type = ('<p class="muted">Tento odber má aj samostatné časy pre: '
@@ -1020,6 +1075,8 @@ def feature_form_html(cal, sub, prefix):
 <h3>Čas vývozu</h3>
 <label>Vývoz začína v deň vývozu o<br><input type="time" name="{prefix}collection_at" required value="{esc(sub.get("collection_at") or DEFAULT_COLLECTION_AT)}"></label>
 <p class="muted">Pripomienka, ktorá sa neodošle do tohto času (napríklad pre chybu servera), sa už nepošle.</p>
+<h3>Ako upozorniť</h3>{channels}
+<p class="muted">Kalendár: udalosť v čase každej pripomienky s upozornením. Odkaz na kalendár je nižšie na stránke.</p>
 <h3>Kedy poslať pripomienku</h3>{reminder_rows(prefix, sub.get("reminders"))}{by_type}"""
 
 
@@ -1036,6 +1093,7 @@ def feature_form_parse(cal, form, old_sub, prefix):
     else:
         sub.pop("zko", None)
     sub["reminders"] = parse_reminders(form, prefix)
+    sub["channels"] = [c for c in core.CHANNELS if f"{prefix}ch_{c}" in form]
     at = form.get(f"{prefix}collection_at", "").strip()
     try:
         sub["collection_at"] = dt.time.fromisoformat(at).strftime("%H:%M") if at else DEFAULT_COLLECTION_AT
@@ -1169,9 +1227,21 @@ class Module(core.Module):
             rows += feature_upcoming(fs, fsub, today, days)
         return sorted(rows)
 
+    def calendar_events(self, cfg, sub, now, features=None):
+        settings = cfg["modules"][self.key]
+        events = []
+        for k, fsub in (sub or {}).items():
+            if k not in OBCE or (features is not None and k not in features) or not isinstance(fsub, dict):
+                continue
+            fs = settings["features"][k]
+            if fs.get("enabled", True) is not False:
+                events += feature_calendar_events(fs, fsub, now)
+        return events
+
     # web UI
     def summary(self, sub):
-        parts = [f"{OBCE[k].title} ({', '.join(fsub.get('types', []))})"
+        parts = [f"{OBCE[k].title} ({', '.join(fsub.get('types', []))}; "
+                 f"{', '.join(core.CHANNELS[c].lower() for c in core.channels_of(fsub) if c in core.CHANNELS)})"
                  for k, fsub in (sub or {}).items() if k in OBCE and isinstance(fsub, dict)]
         return "Odpad: " + "; ".join(parts)
 

@@ -290,6 +290,55 @@ class AllowedFeaturesTests(unittest.TestCase):
         self.assertEqual(feats, ["chorvatsky_grob"])  # zohor is disabled, excluded though granted
 
 
+# ----------------------------------------------------------------- channels
+
+class ChannelsTests(unittest.TestCase):
+    """core.CHANNELS backs the calendar feed (see notifier/ics.py and notifier/web.py)."""
+
+    def test_channels_known_set(self):
+        self.assertEqual(set(core.CHANNELS), {"email", "calendar"})
+        self.assertEqual(core.DEFAULT_CHANNELS, ["email"])
+
+    def test_channels_of_missing_key_defaults_to_email(self):
+        self.assertEqual(core.channels_of({}), ["email"])
+
+    def test_channels_of_non_list_defaults_to_email(self):
+        self.assertEqual(core.channels_of({"channels": "email"}), ["email"])
+
+    def test_channels_of_non_dict_defaults_to_email(self):
+        self.assertEqual(core.channels_of("not-a-dict"), ["email"])
+
+    def test_channels_of_returns_the_given_list(self):
+        self.assertEqual(core.channels_of({"channels": ["calendar"]}), ["calendar"])
+        self.assertEqual(core.channels_of({"channels": ["email", "calendar"]}), ["email", "calendar"])
+
+    def test_check_channels_missing_key_is_not_an_error(self):
+        errors = []
+        core.check_channels("who", {}, errors)
+        self.assertEqual(errors, [])
+
+    def test_check_channels_empty_list_is_an_error(self):
+        errors = []
+        core.check_channels("who", {"channels": []}, errors)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("vyberte aspoň jeden", errors[0])
+
+    def test_check_channels_non_list_is_an_error(self):
+        errors = []
+        core.check_channels("who", {"channels": "email"}, errors)
+        self.assertEqual(len(errors), 1)
+
+    def test_check_channels_unknown_channel_is_an_error(self):
+        errors = []
+        core.check_channels("who", {"channels": ["email", "sms"]}, errors)
+        self.assertTrue(any("neznámy spôsob upozornenia" in e for e in errors))
+
+    def test_check_channels_valid_list_has_no_error(self):
+        errors = []
+        core.check_channels("who", {"channels": ["email", "calendar"]}, errors)
+        self.assertEqual(errors, [])
+
+
 # ---------------------------------------------------------------- schedules
 
 class ScheduleHelperTests(unittest.TestCase):
@@ -543,6 +592,10 @@ class ModuleBaseTests(unittest.TestCase):
 
     def test_upcoming_empty(self):
         self.assertEqual(self.m.upcoming({}, {}, dt.date.today(), 30), [])
+
+    def test_calendar_events_empty(self):
+        self.assertEqual(self.m.calendar_events({}, {}, dt.datetime.now(TZ)), [])
+        self.assertEqual(self.m.calendar_events({}, {}, dt.datetime.now(TZ), features=["x"]), [])
 
     def test_summary_is_title(self):
         self.assertEqual(self.m.summary({}), "Test")

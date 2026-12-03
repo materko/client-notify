@@ -58,6 +58,7 @@ Adresár `./data` (`/data` v kontajneri, vlastník UID 10001) obsahuje:
 | `modules.<modul>.features.<funkcionalita>` | Nastavenia funkcionality. `enabled: false` funkcionalitu vypne. |
 | `recipients[]` | Používatelia: `id`, `username` (login v Authelia), `email`, `name`, `enabled`. |
 | `recipients[].allowed.<modul>` | Zoznam funkcionalít modulu, ktoré admin používateľovi povolil. |
+| `recipients[].calendar_token` | Tajný token odkazu na kalendár. Web UI ho vytvorí pri prvom odbere s kalendárom. |
 | `recipients[].subscriptions.<modul>` | Odber používateľa v module. Bez kľúča používateľ modul neodoberá. |
 
 ## Predpoklady na hostiteľovi
@@ -112,6 +113,20 @@ access_control:
 - Dajte tieto pravidlá pred širšie pravidlá, napríklad `*.example.com`, lebo Authelia použije prvé zhodné pravidlo.
 - Authelia zamietne iných používateľov skôr, ako Sablier kontajner spustí.
 - Web UI kontroluje skupinu aj samo a iným používateľom vráti 403.
+
+### Kalendár (ICS)
+
+- Používateľ si v odbere zvolí spôsob upozornenia: e-mail, kalendár alebo oboje.
+- S kalendárom dostane tajný odkaz `https://<doména>/cal/<token>.ics` (Moje nastavenia → Kalendár).
+- Odkaz vždy vráti aktuálne termíny. Zrušený termín z kalendára zmizne a zmenený termín sa presunie.
+- Udalosť trvá 1 minútu v čase každej pripomienky a má upozornenie na začiatku.
+- Rýchlosť obnovy určuje aplikácia kalendára: Google 8 až 24 hodín, Outlook približne 3 hodiny, Apple podľa nastavenia.
+- Google upozornenia z ICS odkazu môže ignorovať.
+- Tlačidlo „Vytvoriť nový odkaz“ zruší starý odkaz. Admin ho vie použiť aj pre iného používateľa.
+- Router `notifier-cal` v `compose.yml` púšťa cestu `/cal/` bez Authelia. Chráni ju iba token (24 náhodných bajtov).
+- Sablier na tejto ceste používa stratégiu `blocking`, aby aplikácia kalendára dostala ICS aj pri zastavenom kontajneri.
+- Log aplikácie zapisuje cestu ako `/cal/***`. Prístupový log Traefiku token obsahuje, ak ho zapisuje.
+- Kanál kalendár nemá kontrolu zmeškaných pripomienok, lebo aplikácia nevie, kedy kalendár upozornil.
 
 ## Inštalácia
 

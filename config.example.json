@@ -101,6 +101,10 @@
                 "days_before": 1,
                 "at": "19:00"
               }
+            ],
+            "channels": [
+              "email",
+              "calendar"
             ]
           }
         }

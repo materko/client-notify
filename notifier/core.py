@@ -160,6 +160,29 @@ def resolve_config(raw, base):
     return cfg
 
 
+CHANNELS = {"email": "E-mail", "calendar": "Kalendár"}
+DEFAULT_CHANNELS = ["email"]
+
+
+def channels_of(sub):
+    """Return the channels of a subscription (channels, default e-mail only)."""
+    ch = sub.get("channels") if isinstance(sub, dict) else None
+    return list(ch) if isinstance(ch, list) else list(DEFAULT_CHANNELS)
+
+
+def check_channels(who, sub, errors):
+    """Check the channels of a subscription: a list with at least one known channel."""
+    ch = sub.get("channels") if isinstance(sub, dict) else None
+    if ch is None:
+        return
+    if not isinstance(ch, list) or not ch:
+        errors.append(f"{who}: vyberte aspoň jeden spôsob upozornenia (e-mail alebo kalendár)")
+        return
+    for c in ch:
+        if c not in CHANNELS:
+            errors.append(f"{who}: neznámy spôsob upozornenia '{c}' (povolené: {sorted(CHANNELS)})")
+
+
 def check_reminders(who, rems, errors):
     """Check reminder rows of the form {"days_before": n, "at": "HH:MM"}."""
     if not rems:
@@ -403,6 +426,14 @@ class Module:
         """Return [(date, label, source)] with the next events of one subscription.
 
         - features is None for a module without features, else the list of allowed feature keys.
+        """
+        return []
+
+    def calendar_events(self, cfg, sub, now, features=None):
+        """Return the calendar events of one subscription for the ICS feed of the recipient.
+
+        - Each event is a dict: uid, start (aware datetime), minutes, summary, description, url.
+        - uid is unique inside the subscription and stays the same when only the time changes.
         """
         return []
 

@@ -44,6 +44,18 @@ services:
       - traefik.http.middlewares.notifier-sablier.plugin.sablier.sessionDuration=15m
       - traefik.http.middlewares.notifier-sablier.plugin.sablier.dynamic.displayName=Upozornenia
       - traefik.http.middlewares.notifier-sablier.plugin.sablier.dynamic.refreshFrequency=2s
+      # Kalendar (ICS): bez Authelia, kalendarova aplikacia sa neprihlasi. Chrani ho tajny token v odkaze.
+      # Blocking: Sablier caka na start kontajnera a aplikacia dostane ICS, nie stranku "cakajte".
+      - traefik.http.routers.notifier-cal.entrypoints=websecure
+      - traefik.http.routers.notifier-cal.rule=Host(`client-notify.example.com`) && PathPrefix(`/cal/`)
+      - traefik.http.routers.notifier-cal.priority=1100
+      - traefik.http.routers.notifier-cal.service=service-notifier
+      - traefik.http.routers.notifier-cal.tls.certresolver=acmeresolver
+      - traefik.http.routers.notifier-cal.middlewares=notifier-sablier-cal
+      - traefik.http.middlewares.notifier-sablier-cal.plugin.sablier.sablierUrl=http://sablier:10000
+      - traefik.http.middlewares.notifier-sablier-cal.plugin.sablier.group=client-notify
+      - traefik.http.middlewares.notifier-sablier-cal.plugin.sablier.sessionDuration=15m
+      - traefik.http.middlewares.notifier-sablier-cal.plugin.sablier.blocking.timeout=60s
 
   notifier-cron:
     image: client-notify:local

@@ -35,6 +35,10 @@
 - Pripomienka ide ako HTML e-mail s textovou verziou (`multipart/alternative`).
 - HTML verzia má kartu pre každý druh odpadu s farbou nádoby, pokyn s časom vývozu a odkaz na stránku obce.
 - Pätička odkazuje na nastavenia odberu, keď admin vyplní `web_url`.
+- Odber obce má spôsob upozornenia `channels`: `email`, `calendar` alebo oboje (predvolene `email`).
+- E-mailové pripomienky, kontrola zmeškaných pripomienok a e-mail o zmene PDF idú iba odberom s `email`.
+- Odber s `calendar` má v ICS kalendári udalosť v čase každej pripomienky, 30 dní dozadu a 400 dní dopredu.
+- Druhy odpadu s rovnakým dňom vývozu a rovnakým časom pripomienky sú v jednej udalosti.
 - `--force odpad.tables` stiahne tabuľky hneď, `--force odpad.page` skontroluje PDF hneď (všetky obce).
 
 ## Druhy odpadu – Chorvátsky Grob
@@ -81,7 +85,8 @@
     "zohor": {
       "types": ["zko", "plast"],
       "zko": {"area": "zohor", "frequency": "M2"},
-      "reminders": [{"days_before": 1, "at": "19:00"}]
+      "reminders": [{"days_before": 1, "at": "19:00"}],
+      "channels": ["email", "calendar"]
     }
   }
 }

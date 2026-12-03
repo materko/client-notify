@@ -5,6 +5,7 @@
 - A user edits the own contact data and the subscription of each module.
 - Only members of NOTIFIER_USER_GROUP or of the admin group get access.
 - A member of the admin group also edits SMTP, the module settings and all users.
+- /cal/<token>.ics is the calendar feed of one recipient. It has no Authelia login, the secret token protects it.
 - The web UI writes the same config file that the hourly run reads.
 - The script uses only the Python standard library.
 """
@@ -22,7 +23,9 @@ import urllib.parse
 import uuid
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-from . import core
+from zoneinfo import ZoneInfo
+
+from . import core, ics
 from .modules import MODULES
 from .ui import checkbox, esc, hidden, number_field, options
 
@@ -146,6 +149,87 @@ def permission_errors(r, cfg):
     return errors
 
 
+# -------------------------------------------------------------- calendar ---
+
+CAL_PREFIX = "/cal/"
+
+
+def uses_calendar(r):
+    """Return True when a subscription of the recipient has the calendar channel."""
+    for sub in (r.get("subscriptions") or {}).values():
+        subs = sub.values() if isinstance(sub, dict) and "types" not in sub else [sub]
+        if any(isinstance(x, dict) and "calendar" in core.channels_of(x) for x in subs):
+            return True
+    return False
+
+
+def new_calendar_token():
+    return secrets.token_urlsafe(24)
+
+
+def find_by_token(raw, token):
+    """Return the recipient with the calendar token, or None. The compare takes the same time for every token."""
+    found = None
+    for r in raw["recipients"]:
+        t = r.get("calendar_token") or ""
+        if t and hmac.compare_digest(t.encode(), token.encode()):
+            found = r
+    return found
+
+
+def calendar_url(cfg, ident, r):
+    base = (cfg.get("web_url") or "").strip().rstrip("/") or ident.base_url
+    return f"{base}{CAL_PREFIX}{r['calendar_token']}.ics"
+
+
+def calendar_events(cfg, r, now):
+    """Return the ICS events of every allowed subscription of one recipient."""
+    if r.get("enabled", True) is False:
+        return []
+    uid_base = hashlib.sha256(core.recipient_key(r).encode()).hexdigest()[:12]
+    events = []
+    for key, sub in (r.get("subscriptions") or {}).items():
+        if key not in MODULES or cfg["modules"][key].get("enabled", True) is False:
+            continue
+        m = MODULES[key]
+        feats = form_features(cfg, r, key, m, admin=False)  # the feed shows only allowed features
+        if feats is not None and not feats:
+            continue
+        for ev in m.calendar_events(cfg, sub, now, feats):
+            events.append(dict(ev, uid=f"{ev['uid']}-{uid_base}@{core.APP_NAME}"))
+    return events
+
+
+def calendar_feed(raw, token):
+    """Return the ICS text of the recipient with the token. Raise 404 for an unknown token."""
+    r = find_by_token(raw, token)
+    if r is None:
+        raise Response("404 Not Found", "Kalendár neexistuje.")
+    cfg = resolved(raw)
+    now = dt.datetime.now(ZoneInfo(cfg.get("timezone", "Europe/Bratislava")))
+    name = f"{APP_TITLE} – {r.get('name') or r.get('email')}"
+    return ics.calendar(name, calendar_events(cfg, r, now), now)
+
+
+def calendar_html(ident, raw, r, admin_view):
+    """Return the calendar link and the button for a new link, or "" without the calendar channel."""
+    if not uses_calendar(r) or not r.get("calendar_token"):
+        return ""
+    url = calendar_url(resolved(raw), ident, r)
+    webcal = "webcal://" + url.split("://", 1)[-1]
+    return f"""
+<fieldset><legend>Kalendár</legend>
+<p>Odkaz na váš kalendár:<br><input type="text" readonly value="{esc(url)}" style="width:100%" onclick="this.select()"></p>
+<p><a href="{esc(webcal)}">Pridať do kalendára v telefóne alebo počítači (Apple, Outlook)</a></p>
+<p class="muted">Google kalendár: Ďalšie kalendáre → + → Z webovej adresy → vložte odkaz.
+Kalendár sa obnovuje sám podľa aplikácie: Google raz za 8 až 24 hodín, Outlook približne každé 3 hodiny,
+Apple podľa nastavenia účtu. Odkaz nikomu neposielajte, kto ho má, vidí vaše termíny.</p>
+<form method="post" action="/calendar/new" onsubmit="return confirm('Starý odkaz prestane fungovať. Pokračovať?')">
+{hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}{hidden("admin_view", "1" if admin_view else "")}
+<button type="submit">Vytvoriť nový odkaz</button></form>
+</fieldset>"""
+
+
 # -------------------------------------------------------------- identity ---
 
 class Identity:
@@ -157,6 +241,8 @@ class Identity:
         self.groups = [g.strip() for g in groups.split(",") if g.strip()]
         self.admin = ADMIN_GROUP in self.groups
         self.allowed = self.admin or not USER_GROUP or USER_GROUP in self.groups
+        proto = environ.get("HTTP_X_FORWARDED_PROTO") or environ.get("wsgi.url_scheme", "http")
+        self.base_url = f"{proto}://{environ.get('HTTP_HOST', 'localhost')}"
 
 
 def trusted(environ):
@@ -305,8 +391,8 @@ def write_secret_file(path, value):
 # ---------------------------------------------------------------- routes ---
 
 class Response(Exception):
-    def __init__(self, status, body="", headers=None):
-        self.status, self.body, self.headers = status, body, headers or []
+    def __init__(self, status, body="", headers=None, ctype=None):
+        self.status, self.body, self.headers, self.ctype = status, body, headers or [], ctype
 
 
 def redirect(location, msg=""):
@@ -326,7 +412,8 @@ def view_own(ident, raw, query):
     if r is None:
         r = {"email": ident.email, "name": ident.name, "enabled": True, "subscriptions": {}}
         note = '<p class="muted">Zatiaľ nemáte odber. Vyplňte formulár a uložte ho.</p>'
-    body = note + recipient_form(ident, raw, r, admin_view=False) + upcoming(raw, r)
+    body = (note + recipient_form(ident, raw, r, admin_view=False) + calendar_html(ident, raw, r, False)
+            + upcoming(raw, r))
     return page(ident, "Moje nastavenia", body, query.get("msg", ""))
 
 
@@ -361,6 +448,8 @@ def save_recipient(ident, form, test_only=False):
         if test_only:
             send_test_mail(raw, r)
             redirect(back, f"Testovací e-mail odišiel na {r['email']}. Nastavenia sa neuložili.")
+        if uses_calendar(r) and not r.get("calendar_token"):
+            r["calendar_token"] = new_calendar_token()
         if old in raw["recipients"]:
             raw["recipients"][raw["recipients"].index(old)] = r
         else:
@@ -368,6 +457,21 @@ def save_recipient(ident, form, test_only=False):
         write_raw(raw)
     log.info("recipient saved by=%s id=%s email=%s", ident.user, r["id"], r["email"])
     redirect(back, "Nastavenia sú uložené.")
+
+
+def new_calendar_link(ident, form):
+    """Replace the calendar token of the own record, or of any recipient in the admin view."""
+    with config_lock():
+        raw = read_raw()
+        admin_view = ident.admin and form.get("admin_view") == "1"
+        r = find(raw, rid=form.get("id", "")) if admin_view else find(raw, username=ident.user)
+        if r is None or (not admin_view and r.get("id") != form.get("id", "")):
+            raise Response("404 Not Found", "Používateľ neexistuje.")
+        r["calendar_token"] = new_calendar_token()
+        write_raw(raw)
+    log.info("calendar link replaced by=%s id=%s", ident.user, r["id"])
+    back = f"/admin/user?id={r['id']}" if admin_view else "/"
+    redirect(back, "Nový odkaz na kalendár je vytvorený. Starý odkaz už nefunguje.")
 
 
 def send_test_mail(raw, r):
@@ -449,7 +553,8 @@ def view_user(ident, raw, query):
                       for x in raw["recipients"]], r["id"])
     body = (f'<form method="get" action="/admin/user"><label>Prepnúť na používateľa<br>'
             f'<select name="id" onchange="this.form.submit()">{switch}</select></label></form>'
-            + recipient_form(ident, raw, r, admin_view=True) + upcoming(raw, r))
+            + recipient_form(ident, raw, r, admin_view=True) + calendar_html(ident, raw, r, True)
+            + upcoming(raw, r))
     return page(ident, f"Upraviť používateľa {r.get('email')}", body, query.get("msg", ""))
 
 
@@ -574,7 +679,13 @@ GET_ROUTES = {"/": view_own, "/admin/users": view_users, "/admin/user": view_use
 POST_ROUTES = {"/save": lambda i, f: save_recipient(i, f),
                "/test-mail": lambda i, f: save_recipient(i, f, test_only=True),
                "/admin/users/add": add_user, "/admin/users/delete": delete_user,
-               "/admin/settings": save_settings, "/admin/test-mail": admin_test_mail}
+               "/admin/settings": save_settings, "/admin/test-mail": admin_test_mail,
+               "/calendar/new": new_calendar_link}
+
+
+def log_path(path):
+    """Return the path for the log. The calendar token is a secret and stays out of the log."""
+    return CAL_PREFIX + "***" if path.startswith(CAL_PREFIX) else path
 
 
 def app(environ, start_response):
@@ -585,6 +696,11 @@ def app(environ, start_response):
             raise Response("200 OK", "ok")
         if not trusted(environ):
             raise Response("403 Forbidden", "Prístup je povolený iba cez reverse proxy.")
+        if path.startswith(CAL_PREFIX):  # no login: calendar applications cannot use Authelia
+            token = path[len(CAL_PREFIX):]
+            if method != "GET" or not token.endswith(".ics"):
+                raise Response("404 Not Found", "Kalendár neexistuje.")
+            raise Response("200 OK", calendar_feed(read_raw(), token[:-4]), ctype="text/calendar; charset=utf-8")
         if not ident.user:
             raise Response("401 Unauthorized", "Chýba prihlásenie cez Authelia (hlavička Remote-User).")
         if not ident.allowed:
@@ -605,18 +721,19 @@ def app(environ, start_response):
     except Response as r:
         resp = r
     except Exception as e:
-        log.exception("request failed: %s %s", method, path)
+        log.exception("request failed: %s %s", method, log_path(path))
         resp = Response("500 Internal Server Error", f"Chyba servera: {e}")
     body = resp.body
     if not body.lstrip().startswith("<!doctype") and resp.status[:1] in "45":
         body = page(ident, "Chyba", f'<p class="err">{esc(body)}</p><p><a href="/">Späť</a></p>')
-    ctype = "text/html; charset=utf-8" if body.lstrip().startswith("<!doctype") else "text/plain; charset=utf-8"
+    ctype = resp.ctype or ("text/html; charset=utf-8" if body.lstrip().startswith("<!doctype")
+                           else "text/plain; charset=utf-8")
     data = body.encode("utf-8")
     headers = [("Content-Type", ctype), ("Content-Length", str(len(data))),
                ("Cache-Control", "no-store"), ("X-Frame-Options", "DENY"),
                ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "same-origin")] + resp.headers
     if path != "/healthz":
-        log.info("%s %s user=%s status=%s", method, path, ident.user or "-", resp.status.split()[0])
+        log.info("%s %s user=%s status=%s", method, log_path(path), ident.user or "-", resp.status.split()[0])
     start_response(resp.status, headers)
     return [data]
 

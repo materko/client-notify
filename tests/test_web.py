@@ -7,6 +7,8 @@
 - Every config.json lives in a tempfile.TemporaryDirectory.
 """
 
+import datetime as dt
+import hashlib
 import importlib
 import io
 import json
@@ -15,10 +17,15 @@ import tempfile
 import unittest
 import urllib.parse
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 from notifier import core
 
 import notifier.web as web
+from tests._helpers import FIXTURES
+
+TZ = ZoneInfo("Europe/Bratislava")
+MIN_CAL_FILE = os.path.join(FIXTURES, "calendar_data_min.json")
 
 
 def reload_web(**env):
@@ -249,6 +256,285 @@ class RecipientFromFormTests(WebTestCase):
         self.web.write_secret_file(path, "hello")
         with open(path, encoding="utf-8") as f:
             self.assertEqual(f.read(), "hello")
+
+
+# -------------------------------------------------------------------- calendar
+
+class UsesCalendarTests(WebTestCase):
+    def test_true_when_a_subscription_has_the_calendar_channel(self):
+        r = {"subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["calendar"]}}}}
+        self.assertTrue(self.web.uses_calendar(r))
+
+    def test_false_with_email_channel_only(self):
+        r = {"subscriptions": {"odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["email"]}}}}
+        self.assertFalse(self.web.uses_calendar(r))
+
+    def test_false_without_any_subscription(self):
+        self.assertFalse(self.web.uses_calendar({}))
+
+
+class NewCalendarTokenTests(WebTestCase):
+    def test_returns_a_fresh_random_token_each_time(self):
+        t1, t2 = self.web.new_calendar_token(), self.web.new_calendar_token()
+        self.assertNotEqual(t1, t2)
+        self.assertTrue(t1)
+
+
+class FindByTokenTests(WebTestCase):
+    def test_finds_the_recipient_with_the_matching_token(self):
+        raw = {"recipients": [{"id": "a", "calendar_token": "tok1"}, {"id": "b", "calendar_token": "tok2"}]}
+        self.assertEqual(self.web.find_by_token(raw, "tok2")["id"], "b")
+
+    def test_unknown_token_returns_none(self):
+        raw = {"recipients": [{"id": "a", "calendar_token": "tok1"}]}
+        self.assertIsNone(self.web.find_by_token(raw, "nope"))
+
+    def test_recipient_without_a_token_never_matches_an_empty_guess(self):
+        raw = {"recipients": [{"id": "a"}]}
+        self.assertIsNone(self.web.find_by_token(raw, ""))
+
+
+class CalendarUrlTests(WebTestCase):
+    def test_uses_the_configured_web_url(self):
+        cfg = {"web_url": "https://cn.example.com/"}
+        url = self.web.calendar_url(cfg, None, {"calendar_token": "tok123"})
+        self.assertEqual(url, "https://cn.example.com/cal/tok123.ics")
+
+    def test_falls_back_to_the_identity_base_url_without_web_url(self):
+        cfg = {"web_url": ""}
+        ident = self.web.Identity({"HTTP_X_FORWARDED_PROTO": "https", "HTTP_HOST": "cn.example.com"})
+        url = self.web.calendar_url(cfg, ident, {"calendar_token": "tok123"})
+        self.assertEqual(url, "https://cn.example.com/cal/tok123.ics")
+
+
+class CalendarEventsTests(WebTestCase):
+    def _cfg(self):
+        raw = self.web.read_raw()
+        raw["modules"]["odpad"]["features"]["chorvatsky_grob"]["calendar_file"] = MIN_CAL_FILE
+        return self.web.resolved(raw)
+
+    def test_disabled_recipient_gives_no_events(self):
+        cfg = self._cfg()
+        r = {"id": "x", "email": "a@b.cd", "enabled": False,
+             "subscriptions": {"odpad": {"chorvatsky_grob": {
+                 "types": ["bio"], "channels": ["calendar"],
+                 "reminders": [{"days_before": 1, "at": "18:00"}]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}
+        self.assertEqual(self.web.calendar_events(cfg, r, dt.datetime(2026, 12, 1, tzinfo=TZ)), [])
+
+    def test_allowed_feature_events_get_a_recipient_specific_uid_suffix(self):
+        cfg = self._cfg()
+        r = {"id": "x1", "email": "jan@example.com", "enabled": True,
+             "subscriptions": {"odpad": {"chorvatsky_grob": {
+                 "types": ["bio"], "channels": ["calendar"],
+                 "reminders": [{"days_before": 1, "at": "18:00"}]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}
+        events = self.web.calendar_events(cfg, r, dt.datetime(2026, 12, 1, tzinfo=TZ))
+        self.assertEqual(len(events), 1)
+        suffix = hashlib.sha256(core.recipient_key(r).encode()).hexdigest()[:12]
+        self.assertTrue(events[0]["uid"].endswith(f"-{suffix}@{core.APP_NAME}"))
+
+    def test_not_allowed_feature_is_skipped(self):
+        cfg = self._cfg()
+        r = {"id": "x1", "email": "jan@example.com", "enabled": True,
+             "subscriptions": {"odpad": {"chorvatsky_grob": {
+                 "types": ["bio"], "channels": ["calendar"],
+                 "reminders": [{"days_before": 1, "at": "18:00"}]}}},
+             "allowed": {"odpad": []}}
+        events = self.web.calendar_events(cfg, r, dt.datetime(2026, 12, 1, tzinfo=TZ))
+        self.assertEqual(events, [])
+
+    def test_disabled_module_is_skipped(self):
+        cfg = self._cfg()
+        cfg["modules"]["odpad"]["enabled"] = False
+        r = {"id": "x1", "email": "jan@example.com", "enabled": True,
+             "subscriptions": {"odpad": {"chorvatsky_grob": {
+                 "types": ["bio"], "channels": ["calendar"],
+                 "reminders": [{"days_before": 1, "at": "18:00"}]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}
+        events = self.web.calendar_events(cfg, r, dt.datetime(2026, 12, 1, tzinfo=TZ))
+        self.assertEqual(events, [])
+
+
+class CalendarFeedTests(WebTestCase):
+    def test_unknown_token_raises_404(self):
+        raw = self.web.read_raw()
+        with self.assertRaises(self.web.Response) as cm:
+            self.web.calendar_feed(raw, "nope")
+        self.assertEqual(cm.exception.status, "404 Not Found")
+
+    def test_known_token_returns_ics_text_naming_the_recipient(self):
+        self.write_raw_config({"admin_email": "admin@example.com", "recipients": [
+            {"id": "x1", "email": "jan@example.com", "name": "Ján", "enabled": True,
+             "calendar_token": "tok123", "subscriptions": {"odpad": {"chorvatsky_grob": {
+                 "types": ["bio"], "channels": ["calendar"],
+                 "reminders": [{"days_before": 1, "at": "18:00"}]}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}]})
+        raw = self.web.read_raw()
+        text = self.web.calendar_feed(raw, "tok123")
+        self.assertTrue(text.startswith("BEGIN:VCALENDAR\r\n"))
+        self.assertTrue(text.endswith("END:VCALENDAR\r\n"))
+        self.assertIn("Ján", text)
+
+
+class CalendarHtmlTests(WebTestCase):
+    def test_empty_without_the_calendar_channel(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "jan"})
+        raw = self.web.read_raw()
+        r = {"id": "x", "subscriptions": {
+            "odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["email"]}}}}
+        self.assertEqual(self.web.calendar_html(ident, raw, r, False), "")
+
+    def test_empty_without_a_token_even_with_the_calendar_channel(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "jan"})
+        raw = self.web.read_raw()
+        r = {"id": "x", "subscriptions": {
+            "odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["calendar"]}}}}
+        self.assertEqual(self.web.calendar_html(ident, raw, r, False), "")
+
+    def test_shows_the_link_the_webcal_link_and_the_new_link_form(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "jan"})
+        raw = self.web.read_raw()
+        raw["web_url"] = "https://cn.example.com/"
+        r = {"id": "x1", "calendar_token": "tok123", "subscriptions": {
+            "odpad": {"chorvatsky_grob": {"types": ["bio"], "channels": ["calendar"]}}}}
+        html = self.web.calendar_html(ident, raw, r, False)
+        self.assertIn("https://cn.example.com/cal/tok123.ics", html)
+        self.assertIn("webcal://cn.example.com/cal/tok123.ics", html)
+        self.assertIn('action="/calendar/new"', html)
+
+
+class SaveRecipientCalendarTokenTests(WebTestCase):
+    def _seed(self):
+        """An existing recipient already allowed to use chorvatsky_grob, no subscription yet."""
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "subscriptions": {},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}]})
+
+    def test_creates_a_token_when_the_calendar_channel_is_subscribed(self):
+        self._seed()
+        status, _, _ = self.call("POST", "/save", user="eva", form={
+            "id": "eva1", "email": "eva@example.com", "enabled": "on",
+            "m_odpad_chorvatsky_grob_type_bio": "on", "m_odpad_chorvatsky_grob_collection_at": "05:00",
+            "m_odpad_chorvatsky_grob_ch_calendar": "on",
+            "m_odpad_chorvatsky_grob_rem_days_0": "1", "m_odpad_chorvatsky_grob_rem_at_0": "18:00"})
+        self.assertEqual(status, "303 See Other")
+        raw = self.read_raw_config()
+        self.assertTrue(raw["recipients"][0].get("calendar_token"))
+
+    def test_no_token_with_the_email_channel_only(self):
+        self._seed()
+        status, _, _ = self.call("POST", "/save", user="eva", form={
+            "id": "eva1", "email": "eva@example.com", "enabled": "on",
+            "m_odpad_chorvatsky_grob_type_bio": "on", "m_odpad_chorvatsky_grob_collection_at": "05:00",
+            "m_odpad_chorvatsky_grob_ch_email": "on",
+            "m_odpad_chorvatsky_grob_rem_days_0": "1", "m_odpad_chorvatsky_grob_rem_at_0": "18:00"})
+        self.assertEqual(status, "303 See Other")
+        raw = self.read_raw_config()
+        self.assertNotIn("calendar_token", raw["recipients"][0])
+
+    def test_keeps_an_existing_token_on_resave(self):
+        self.write_raw_config({"recipients": [
+            {"id": "jan1", "username": "eva", "email": "eva@example.com", "calendar_token": "oldtok",
+             "subscriptions": {"odpad": {"chorvatsky_grob": {
+                 "types": ["bio"], "channels": ["calendar"],
+                 "reminders": [{"days_before": 1, "at": "18:00"}], "collection_at": "05:00"}}},
+             "allowed": {"odpad": ["chorvatsky_grob"]}}]})
+        status, _, _ = self.call("POST", "/save", user="eva", form={
+            "id": "jan1", "email": "eva@example.com", "enabled": "on",
+            "m_odpad_chorvatsky_grob_type_bio": "on", "m_odpad_chorvatsky_grob_collection_at": "05:00",
+            "m_odpad_chorvatsky_grob_ch_calendar": "on",
+            "m_odpad_chorvatsky_grob_rem_days_0": "1", "m_odpad_chorvatsky_grob_rem_at_0": "18:00"})
+        self.assertEqual(status, "303 See Other")
+        self.assertEqual(self.read_raw_config()["recipients"][0]["calendar_token"], "oldtok")
+
+
+class NewCalendarLinkRouteTests(WebTestCase):
+    def test_own_record_gets_a_new_token(self):
+        self.write_raw_config({"recipients": [
+            {"id": "jan1", "username": "eva", "email": "eva@example.com", "calendar_token": "old"}]})
+        status, _, _ = self.call("POST", "/calendar/new", user="eva", form={"id": "jan1"})
+        self.assertEqual(status, "303 See Other")
+        self.assertNotEqual(self.read_raw_config()["recipients"][0]["calendar_token"], "old")
+
+    def test_admin_can_reset_any_record_with_admin_view(self):
+        self.write_raw_config({"recipients": [
+            {"id": "jan1", "username": "jan", "email": "jan@example.com", "calendar_token": "old"}]})
+        status, _, _ = self.call("POST", "/calendar/new", user="morky", groups="admins",
+                                 form={"id": "jan1", "admin_view": "1"})
+        self.assertEqual(status, "303 See Other")
+        self.assertNotEqual(self.read_raw_config()["recipients"][0]["calendar_token"], "old")
+
+    def test_non_admin_cannot_reset_another_users_token(self):
+        self.write_raw_config({"recipients": [
+            {"id": "jan1", "username": "jan", "email": "jan@example.com", "calendar_token": "old"},
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "calendar_token": "evaold"}]})
+        status, _, _ = self.call("POST", "/calendar/new", user="eva", form={"id": "jan1"})
+        self.assertEqual(status, "404 Not Found")
+        self.assertEqual(self.read_raw_config()["recipients"][0]["calendar_token"], "old")
+
+
+class CalFeedRouteTests(WebTestCase):
+    def test_get_ics_without_remote_user_succeeds(self):
+        self.write_raw_config({"admin_email": "admin@example.com", "recipients": [
+            {"id": "x1", "email": "jan@example.com", "name": "Ján", "enabled": True,
+             "calendar_token": "tok123", "subscriptions": {}}]})
+        env = {"REQUEST_METHOD": "GET", "PATH_INFO": "/cal/tok123.ics", "REMOTE_ADDR": "172.18.0.2"}
+        out = {}
+        body = b"".join(self.web.app(env, lambda s, h: out.update(status=s, headers=dict(h))))
+        self.assertEqual(out["status"], "200 OK")
+        self.assertIn("text/calendar", out["headers"]["Content-Type"])
+        self.assertIn(b"BEGIN:VCALENDAR", body)
+
+    def test_unknown_token_is_404(self):
+        env = {"REQUEST_METHOD": "GET", "PATH_INFO": "/cal/nope.ics", "REMOTE_ADDR": "172.18.0.2"}
+        out = {}
+        self.web.app(env, lambda s, h: out.update(status=s))
+        self.assertEqual(out["status"], "404 Not Found")
+
+    def test_post_to_a_calendar_path_is_404(self):
+        env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/cal/tok123.ics", "REMOTE_ADDR": "172.18.0.2",
+               "CONTENT_LENGTH": "0", "wsgi.input": io.BytesIO(b"")}
+        out = {}
+        self.web.app(env, lambda s, h: out.update(status=s))
+        self.assertEqual(out["status"], "404 Not Found")
+
+    def test_path_without_the_ics_suffix_is_404(self):
+        env = {"REQUEST_METHOD": "GET", "PATH_INFO": "/cal/tok123", "REMOTE_ADDR": "172.18.0.2"}
+        out = {}
+        self.web.app(env, lambda s, h: out.update(status=s))
+        self.assertEqual(out["status"], "404 Not Found")
+
+    def test_untrusted_network_is_forbidden_for_the_calendar_path_too(self):
+        reload_web(NOTIFIER_CONFIG=self.config_path, NOTIFIER_TRUSTED_NETS="10.0.0.0/8")
+        env = {"REQUEST_METHOD": "GET", "PATH_INFO": "/cal/tok123.ics", "REMOTE_ADDR": "172.18.0.2"}
+        out = {}
+        self.web.app(env, lambda s, h: out.update(status=s))
+        self.assertEqual(out["status"], "403 Forbidden")
+
+
+class LogPathTests(WebTestCase):
+    def test_log_path_hides_the_calendar_token(self):
+        self.assertEqual(self.web.log_path("/cal/secret123.ics"), "/cal/***")
+        self.assertEqual(self.web.log_path("/admin/settings"), "/admin/settings")
+
+    def test_request_log_does_not_contain_the_token(self):
+        self.write_raw_config({"admin_email": "admin@example.com", "recipients": [
+            {"id": "x1", "email": "jan@example.com", "calendar_token": "verysecrettoken123",
+             "subscriptions": {}}]})
+        env = {"REQUEST_METHOD": "GET", "PATH_INFO": "/cal/verysecrettoken123.ics",
+               "REMOTE_ADDR": "172.18.0.2"}
+        with self.assertLogs(self.web.log, level="INFO") as cm:
+            self.web.app(env, lambda s, h: None)
+        joined = "\n".join(cm.output)
+        self.assertNotIn("verysecrettoken123", joined)
+        self.assertIn("/cal/***", joined)
+
+
+class ResponseCtypeTests(WebTestCase):
+    def test_response_stores_the_given_ctype(self):
+        r = self.web.Response("200 OK", "body", ctype="text/calendar; charset=utf-8")
+        self.assertEqual(r.ctype, "text/calendar; charset=utf-8")
 
 
 # ---------------------------------------------------------------------- misc
@@ -571,7 +857,7 @@ class AdminPermissionsTests(WebTestCase):
         status, _, _ = self.call("POST", "/save", user="morky", groups="admins", form={
             "email": "morky@example.com", "enabled": "on",
             "m_odpad_chorvatsky_grob_type_bio": "on", "m_odpad_chorvatsky_grob_collection_at": "05:00",
-            "m_odpad_chorvatsky_grob_rem_days_0": "1", "m_odpad_chorvatsky_grob_rem_at_0": "18:00"})
+            "m_odpad_chorvatsky_grob_ch_email": "on", "m_odpad_chorvatsky_grob_rem_days_0": "1", "m_odpad_chorvatsky_grob_rem_at_0": "18:00"})
         self.assertEqual(status, "303 See Other")
         raw = self.read_raw_config()
         r = next(x for x in raw["recipients"] if x["email"] == "morky@example.com")
