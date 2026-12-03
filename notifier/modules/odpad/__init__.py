@@ -6,6 +6,8 @@
 - A failed download or a changed table causes an e-mail to the admin.
 - Every page_check.interval_hours hours the module compares the PDF files on the web page.
 - A changed PDF file causes an e-mail to the admin and to all subscribers of the module.
+- Every run compares the table dates with the PDF data in calendar_data.json.
+- A difference between a table and the PDF data causes one e-mail to the admin.
 """
 
 import collections
@@ -468,6 +470,48 @@ def check_calendar_coverage(ctx, cal, schedule):
     ctx.state["missing_data_reported"] = report
 
 
+def pdf_table_mismatches(cal, schedule):
+    """Return text lines with the dates that differ between a table and calendar_data.json."""
+    lines = []
+    for year in sorted(schedule.tables):
+        ydata = cal["years"].get(str(year))
+        if ydata is None:
+            continue
+        for area, table in sorted(schedule.tables[year].items()):
+            title = table_title(cal, f"{year}|{area}")
+            pairs = [(code, code, set(zko_dates(cal, year, area, code)))
+                     for code in cal["zko"]["frequencies"]]
+            for wtype, code in SHEET_TYPE_CODES.items():
+                pdf = ydata["dates"].get(wtype)
+                if pdf is not None:
+                    pairs.append((cal.get("short_names", {}).get(wtype, wtype), code,
+                                  {dt.date.fromisoformat(d) for d in pdf}))
+            for name, code, pdf in pairs:
+                tab = set(table["codes"].get(code, []))
+                lines += [f"  {title}, {name}: len v tabuľke {d.isoformat()}" for d in sorted(tab - pdf)]
+                lines += [f"  {title}, {name}: len v PDF {d.isoformat()}" for d in sorted(pdf - tab)]
+    return lines
+
+
+def check_pdf_vs_tables(ctx, cal, schedule):
+    """Tell the admin once when the dates in a table and in calendar_data.json differ."""
+    lines = pdf_table_mismatches(cal, schedule)
+    report = hashlib.sha256("\n".join(lines).encode()).hexdigest()
+    if not lines:
+        ctx.state.pop("mismatch_reported", None)
+        return
+    if ctx.state.get("mismatch_reported") == report:
+        return
+    log.warning("table and PDF differ: %d date(s)", len(lines))
+    ctx.admin_mail("Odpad: tabuľka a PDF sa nezhodujú",
+                   "Termíny v tabuľke obce a v calendar_data.json (údaje z PDF) sa líšia:\n\n"
+                   + "\n".join(lines) +
+                   "\n\nPripomienky idú podľa tabuľky.\n"
+                   "Overte termíny v PDF a opravte calendar_data.json alebo upozornite obec.\n"
+                   f"Stránka: {cal['source_url']}")
+    ctx.state["mismatch_reported"] = report
+
+
 def fmt_ts(v):
     return v.replace("T", " ")[:16] if v else "–"
 
@@ -547,6 +591,12 @@ class Module(core.Module):
             ok = False
             notes.append("coverage mail failed")
             log.error("coverage mail failed: %s", e)
+        try:
+            check_pdf_vs_tables(ctx, cal, schedule)
+        except Exception as e:
+            ok = False
+            notes.append("mismatch check failed")
+            log.error("mismatch check failed: %s", e)
 
         cutoff = (ctx.today - dt.timedelta(days=60)).isoformat()
         ctx.state["sent"] = {k: v for k, v in ctx.state.get("sent", {}).items()

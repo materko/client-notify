@@ -16,6 +16,9 @@
 - Modul kontroluje PDF každých N hodín (Web UI → Nastavenia, predvolene 24).
 - Keď obec zmení PDF, e-mail dostane admin aj všetci odberatelia modulu.
 - Keď pre rok o 30 dní nie sú údaje pre niektorý odber, admin dostane e-mail.
+- Každý beh porovná termíny ZKO, BIO, KU, PKV a PAP v tabuľke s `calendar_data.json`.
+- Keď sa termíny líšia, admin dostane jeden e-mail `Odpad: tabuľka a PDF sa nezhodujú` so zoznamom dátumov.
+- Nový e-mail príde iba vtedy, keď sa zoznam rozdielov zmení.
 - `--force odpad.tables` stiahne tabuľky hneď, `--force odpad.page` skontroluje PDF hneď.
 
 ## Druhy odpadu
