@@ -221,6 +221,14 @@ class PageAndFormHtmlTests(WebTestCase):
         self.assertIn('data-label="E-mail"', body)
         self.assertIn('class="danger"', body)
 
+    def test_add_user_form_keeps_hidden_input_outside_the_card(self):
+        status, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertEqual(status, "200 OK")
+        self.assertRegex(body, r'action="/admin/users/add"><input type="hidden"[^>]*><fieldset><legend>Nový používateľ</legend>')
+
+    def test_css_clears_the_floated_legend_for_every_following_element(self):
+        self.assertIn("legend~*{clear:both}", self.web.CSS)
+
 
 class NavLinksTests(WebTestCase):
     def ident(self, admin):

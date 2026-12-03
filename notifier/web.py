@@ -284,7 +284,7 @@ h2{font-size:1.2rem;margin:2rem 0 .8rem}
 h3{font-size:.95rem;margin:1.2rem 0 .4rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
 fieldset{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);margin:0 0 1rem;padding:1rem clamp(1rem,3vw,1.5rem) 1.2rem;min-width:0}
 legend{float:left;width:100%;padding:0 0 .4rem;margin:0 0 .6rem;font-weight:700;font-size:1.1rem;border-bottom:1px solid var(--line)}
-legend+*{clear:both}
+legend~*{clear:both}
 fieldset fieldset{box-shadow:none;background:var(--bg);margin-top:1rem}
 fieldset fieldset legend{font-size:1rem}
 label{display:flex;flex-direction:column;gap:.3rem;margin:.6rem 0;font-weight:500;max-width:34rem}
@@ -575,7 +575,7 @@ def view_users(ident, raw, query):
     body = f"""<div class="table-wrap"><table class="list"><tr class="head"><th>Login</th><th>E-mail</th><th>Meno</th><th>Odber</th><th>Aktívny</th><th></th></tr>
 {rows or '<tr><td colspan="6" class="muted">Žiadni používatelia.</td></tr>'}</table></div>
 <h2>Pridať používateľa</h2>
-<form method="post" action="/admin/users/add"><fieldset><legend>Nový používateľ</legend>{hidden("csrf", csrf_token(ident.user))}
+<form method="post" action="/admin/users/add">{hidden("csrf", csrf_token(ident.user))}<fieldset><legend>Nový používateľ</legend>
 <label>Login v Authelia (nepovinné)<br><input type="text" name="username"></label>
 <label>E-mail<br><input type="email" name="email" required></label>
 <label>Meno<br><input type="text" name="name"></label>
