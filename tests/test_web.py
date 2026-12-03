@@ -937,7 +937,7 @@ class AdminPermissionsTests(WebTestCase):
         raw = self.read_raw_config()
         self.assertEqual(raw["recipients"][0]["allowed"]["odpad"], ["chorvatsky_grob"])
 
-    def test_admin_view_save_rejects_subscription_of_a_not_allowed_obec(self):
+    def test_admin_view_save_ignores_inputs_of_a_not_allowed_obec(self):
         self.write_raw_config({"recipients": [
             {"id": "jan1", "username": "jan", "email": "jan@example.com", "subscriptions": {},
              "allowed": {"odpad": []}}]})
@@ -945,8 +945,47 @@ class AdminPermissionsTests(WebTestCase):
             "id": "jan1", "admin_view": "1", "username": "jan", "email": "jan@example.com",
             "enabled": "on", "m_odpad_chorvatsky_grob_type_bio": "on",
             "m_odpad_chorvatsky_grob_collection_at": "05:00"})
-        self.assertEqual(status, "400 Bad Request")
-        self.assertIn("nie je povolený", body)
+        self.assertEqual(status, "303 See Other", body)
+        self.assertEqual(self.read_raw_config()["recipients"][0]["subscriptions"], {})
+
+    def test_admin_view_save_removes_the_subscription_when_the_permission_goes(self):
+        sub = {"types": ["bio"], "collection_at": "05:00", "reminders": [{"days_before": 1, "at": "18:00"}]}
+        self.write_raw_config({"recipients": [
+            {"id": "jan1", "username": "jan", "email": "jan@example.com",
+             "subscriptions": {"odpad": {"chorvatsky_grob": sub, "zohor": {"types": ["plast"]}}},
+             "allowed": {"odpad": ["chorvatsky_grob", "zohor"]}}]})
+        status, _, body = self.call("POST", "/save", user="morky", groups="admins", form={
+            "id": "jan1", "admin_view": "1", "username": "jan", "email": "jan@example.com",
+            "enabled": "on", "allow_odpad_zohor": "on", "m_odpad_zohor_type_plast": "on",
+            "m_odpad_zohor_collection_at": "05:00", "m_odpad_zohor_ch_email": "on",
+            "m_odpad_zohor_rem_days_0": "1", "m_odpad_zohor_rem_at_0": "18:00"})
+        self.assertEqual(status, "303 See Other", body)
+        r = self.read_raw_config()["recipients"][0]
+        self.assertEqual(r["allowed"]["odpad"], ["zohor"])
+        self.assertEqual(list(r["subscriptions"]["odpad"]), ["zohor"])
+
+    def test_admin_view_shows_only_the_allowed_obec(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
+        raw = self.web.read_raw()
+        r = {"id": "x", "email": "a@b.cd", "allowed": {"odpad": ["chorvatsky_grob"]}}
+        html = self.web.recipient_form(ident, raw, r, admin_view=True)
+        self.assertIn('id="tab_odpad_obec_chorvatsky_grob"', html)
+        self.assertNotIn("m_odpad_zohor_", html)
+        self.assertIn('name="allow_odpad_zohor"', html)  # the permission checkbox stays
+
+    def test_admin_view_without_permissions_opens_the_permissions_tab_first(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
+        html = self.web.recipient_form(ident, self.web.read_raw(), {"id": "x", "email": "a@b.cd"}, admin_view=True)
+        self.assertIn('id="tab_page_povolenia" value="povolenia" checked', html)
+        self.assertLess(html.index('for="tab_page_povolenia"'), html.index('for="tab_page_terminy"'))
+        self.assertIn("Najprv zaškrtnite moduly a funkcionality v tabe Povolenia a uložte.", html)
+        self.assertNotIn("m_odpad_chorvatsky_grob_", html)
+
+    def test_admin_own_form_shows_every_enabled_obec(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
+        html = self.web.recipient_form(ident, self.web.read_raw(), {"id": "x", "email": "a@b.cd"}, admin_view=False)
+        self.assertIn("m_odpad_zohor_", html)
+        self.assertNotIn('id="tab_page_povolenia"', html)
 
     def test_admin_own_save_adds_subscribed_obec_to_allowed(self):
         status, _, _ = self.call("POST", "/save", user="morky", groups="admins", form={
@@ -1052,7 +1091,6 @@ class TabHelpersTests(WebTestCase):
         self.assertEqual(self.web.with_tab("/", "x&msg=hack"), "/")
 
     def test_error_tab_finds_the_tab_of_the_first_problem(self):
-        self.assertEqual(self.web.error_tab(["obec Zohor nie je povolený"]), "povolenia")
         self.assertEqual(self.web.error_tab(["Formulár (odpad): chýba typ"]), "odbery")
         self.assertEqual(self.web.error_tab(["a@b: e-mail chýba alebo nie je platný"]), "kontakt")
 
@@ -1187,3 +1225,60 @@ class SettingsTabsTests(WebTestCase):
                                         for k, v in (("pdf_interval_hours", "24"), ("sheets_interval_days", "7"))}})
         self.assertEqual(status, "303 See Other", body)
         self.assertTrue(loc.startswith("/admin/settings?tab=monitoring&msg="), loc)
+
+
+class DropUnallowedTests(WebTestCase):
+    def test_removes_not_allowed_features_and_empty_modules(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        r = {"allowed": {"odpad": ["zohor"]}, "subscriptions": {"odpad": {"zohor": {}, "chorvatsky_grob": {}}}}
+        self.assertEqual(self.web.drop_unallowed(r, cfg), ["Vývoz odpadu – Chorvátsky Grob"])
+        self.assertEqual(r["subscriptions"], {"odpad": {"zohor": {}}})
+        r = {"subscriptions": {"odpad": {"zohor": {}}}}
+        self.web.drop_unallowed(r, cfg)
+        self.assertEqual(r["subscriptions"], {})
+
+    def test_keeps_other_keys_and_unknown_shapes(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        r = {"allowed": {}, "subscriptions": {"odpad": "bad", "x": {"a": 1}}}
+        self.assertEqual(self.web.drop_unallowed(r, cfg), [])
+        self.assertEqual(r["subscriptions"], {"odpad": "bad", "x": {"a": 1}})
+        self.assertEqual(self.web.drop_unallowed({}, cfg), [])
+
+
+class UserLabelTests(WebTestCase):
+    def test_name_email_and_login(self):
+        self.assertEqual(self.web.user_label({"name": "Ján", "email": "j@x.sk", "username": "jan"}),
+                         "Ján · j@x.sk · login jan")
+
+    def test_without_login_and_name(self):
+        self.assertEqual(self.web.user_label({"name": "Jarka", "email": "j@x.sk", "username": ""}), "Jarka · j@x.sk")
+        self.assertEqual(self.web.user_label({"email": "j@x.sk"}), "j@x.sk")
+        self.assertEqual(self.web.user_label({"id": "a1"}), "a1")
+
+    def test_switch_has_no_dashes_for_a_user_without_login(self):
+        self.write_raw_config({"recipients": [{"id": "u1", "email": "a@b.cd", "name": "Jarka", "subscriptions": {}}]})
+        _, _, body = self.call("GET", "/admin/user", user="morky", groups="admins", query="id=u1")
+        self.assertIn('<option value="u1" selected>Jarka · a@b.cd</option>', body)
+
+
+class AddUserPermissionsTests(WebTestCase):
+    def test_add_form_has_the_module_and_feature_checkboxes(self):
+        _, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
+        self.assertIn("<legend>Moduly a funkcionality</legend>", body)
+        self.assertIn('name="allow_odpad_chorvatsky_grob"', body)
+        self.assertIn('name="allow_odpad_zohor"', body)
+
+    def test_add_with_a_feature_saves_it_and_opens_the_subscriptions_tab(self):
+        status, loc, _ = self.call("POST", "/admin/users/add", user="morky", groups="admins", form={
+            "email": "n@example.com", "name": "N", "allow_odpad_chorvatsky_grob": "on"})
+        self.assertEqual(status, "303 See Other")
+        r = self.read_raw_config()["recipients"][0]
+        self.assertEqual(r["allowed"], {"odpad": ["chorvatsky_grob"]})
+        self.assertIn(f"/admin/user?id={r['id']}&tab=odbery&msg=", loc)
+
+    def test_add_without_a_feature_opens_the_permissions_tab(self):
+        status, loc, _ = self.call("POST", "/admin/users/add", user="morky", groups="admins", form={
+            "email": "n@example.com"})
+        self.assertEqual(status, "303 See Other")
+        self.assertIn("&tab=povolenia&msg=", loc)
+        self.assertEqual(self.read_raw_config()["recipients"][0]["allowed"], {"odpad": []})

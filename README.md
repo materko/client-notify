@@ -20,8 +20,10 @@
 - Modul môže mať funkcionality, napríklad modul `odpad` má jednu funkcionalitu pre každú obec.
 - Každá funkcionalita má vlastné nastavenia v `modules.<modul>.features.<funkcionalita>`.
 - Admin zapne alebo vypne funkcionalitu pre všetkých v nastaveniach modulu.
-- Admin povolí funkcionalitu jednotlivému používateľovi v jeho detaile (sekcia Povolenia).
-- Používateľ vidí a odoberá iba povolené funkcionality. Bez povolenia nevidí modul vôbec.
+- Admin vyberie moduly a funkcionality už pri pridaní používateľa, neskôr ich zmení v tabe Povolenia.
+- Nastavenia odberu funkcionality sa zobrazia až po uložení povolenia, aj adminovi v detaile používateľa.
+- Používateľ vidí a odoberá iba povolené funkcionality. Nepovolenú funkcionalitu nevidí vôbec, bez povolenia nevidí ani modul.
+- Keď admin povolenie zruší, aplikácia pri uložení zmaže aj odber tejto funkcionality.
 - Admin má pre svoj vlastný odber všetky zapnuté funkcionality.
 - Modul bez funkcionalít vidí každý používateľ.
 - Starší `config.json` (odpad iba pre Chorvátsky Grob) prevedie aplikácia sama a existujúcim odberateľom povolí Chorvátsky Grob.

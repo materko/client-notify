@@ -14,6 +14,7 @@ import datetime as dt
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -114,7 +115,7 @@ def visible_modules(cfg, r, admin):
     return out
 
 
-def allowed_html(cfg, r):
+def allowed_html(cfg, r, legend="Povolenia"):
     """Return the admin checkboxes that allow the features of every module to one recipient."""
     parts = []
     for k, m in MODULES.items():
@@ -127,8 +128,8 @@ def allowed_html(cfg, r):
         parts.append(f"<h3>{esc(m.title)}</h3>{boxes}")
     if not parts:
         return ""
-    return ('<fieldset><legend>Povolenia</legend><p class="muted">Používateľ vidí a dostáva iba '
-            'povolené funkcionality.</p>' + "".join(parts) + "</fieldset>")
+    return (f'<fieldset><legend>{esc(legend)}</legend><p class="muted">Používateľ vidí a dostáva iba '
+            'povolené funkcionality. Nastavenia odberu sa zobrazia po uložení.</p>' + "".join(parts) + "</fieldset>")
 
 
 def allowed_from_form(form, cfg):
@@ -137,17 +138,24 @@ def allowed_from_form(form, cfg):
             for k, m in MODULES.items() if m.features(cfg["modules"][k])}
 
 
-def permission_errors(r, cfg):
-    """Return errors for subscriptions of features that the recipient is not allowed to use."""
-    errors = []
+def drop_unallowed(r, cfg):
+    """Remove the subscriptions of features that the recipient may not use. Return the removed titles.
+
+    - A module subscription without a feature left is removed too.
+    """
+    removed = []
+    subs = r.get("subscriptions") or {}
     for k, m in MODULES.items():
         feats = {f: title for f, title, _ in m.features(cfg["modules"][k])}
+        if not feats or not isinstance(subs.get(k), dict):
+            continue
         granted = set(((r.get("allowed") or {}).get(k)) or [])
-        for f in ((r.get("subscriptions") or {}).get(k) or {}):
-            if f in feats and f not in granted:
-                errors.append(f"Odber {m.title} – {feats[f]} nie je povolený. "
-                              f"Zaškrtnite povolenie alebo zrušte odber.")
-    return errors
+        for f in [f for f in subs[k] if f in feats and f not in granted]:
+            removed.append(f"{m.title} – {feats[f]}")
+            del subs[k][f]
+        if not subs[k]:
+            del subs[k]
+    return removed
 
 
 # -------------------------------------------------------------- calendar ---
@@ -405,14 +413,15 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
     if admin_view:
         extra = (f'<label>Login v Authelia (prázdne = iba e-mail bez prihlásenia)<br>'
                  f'<input type="text" name="username" value="{esc(r.get("username", ""))}"></label>')
-    admin_features = admin_view or ident.admin  # the admin form shows every enabled feature
-    shown = visible_modules(cfg, r, admin_features)
+    own_admin = ident.admin and not admin_view  # the own form of an admin shows every enabled feature
+    shown = visible_modules(cfg, r, own_admin)
     modules = "".join(
         f'<fieldset><legend>{esc(m.title)}</legend>'
         f'{m.form_html(cfg, (r.get("subscriptions") or {}).get(k), prefix(k), feats)}</fieldset>'
         for k, m, feats in shown)
     if not shown:
-        modules = '<p class="muted">Admin vám zatiaľ nepovolil žiadne upozornenia.</p>'
+        modules = ('<p class="muted">Najprv zaškrtnite moduly a funkcionality v tabe Povolenia a uložte.</p>'
+                   if admin_view else '<p class="muted">Admin vám zatiaľ nepovolil žiadne upozornenia.</p>')
     contact = f"""<fieldset><legend>Kontakt</legend>
 <label>E-mail<br><input type="email" name="email" required value="{esc(r.get("email", ""))}"></label>
 <label>Meno (oslovenie v e-maile)<br><input type="text" name="name" value="{esc(r.get("name", ""))}"></label>
@@ -423,8 +432,9 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
     items = [("terminy", "Termíny", upcoming(raw, r) or '<p class="muted">Zatiaľ nemáte žiadny odber.</p>', ""),
              ("odbery", "Odbery", modules, "ok" if subscribed else "off"),
              ("kontakt", "Kontakt", contact, "")]
-    if admin_view and allowed_html(cfg, r):
-        items.append(("povolenia", "Povolenia", allowed_html(cfg, r), ""))
+    perms = allowed_html(cfg, r) if admin_view else ""
+    if perms:
+        items.insert(0, ("povolenia", "Povolenia", perms, "ok" if any((r.get("allowed") or {}).values()) else "off"))
     cal = calendar_html(ident, raw, r, admin_view)
     if cal:
         items.append(("kalendar", "Kalendár", cal, ""))
@@ -432,7 +442,7 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
         bad = error_tab(errors)
         items = [(k, t, b, "err" if k == bad else badge) for k, t, b, badge in items]
         active = bad
-    active = active or ("terminy" if subscribed else "odbery")
+    active = active or ("terminy" if subscribed else "odbery" if shown or not perms else "povolenia")
     return f"""{summary_html(cfg, r)}
 <form method="post" action="/save" data-guard>
 {hidden("csrf", csrf_token(ident.user))}{hidden("id", r.get("id", ""))}{hidden("admin_view", "1" if admin_view else "")}
@@ -445,8 +455,6 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
 def error_tab(errors):
     """Return the tab of the recipient form that shows the first problem of the errors."""
     text = " ".join(errors)
-    if "nie je povolený" in text:
-        return "povolenia"
     if re.search(r"Formulár \(", text):
         return "odbery"
     return "kontakt"
@@ -551,14 +559,16 @@ def recipient_from_form(form, old, cfg, admin_view, admin=False):
         if not r["username"]:
             r.pop("username")
         r["allowed"] = allowed_from_form(form, cfg)
-    subs = dict(old.get("subscriptions") or {})
-    for key, m, feats in visible_modules(cfg, old, admin_view or admin):
+    subs = json.loads(json.dumps(old.get("subscriptions") or {}))
+    for key, m, feats in visible_modules(cfg, old, admin and not admin_view):
         sub = m.form_parse(form, subs.get(key), cfg, prefix(key), feats)
         if sub is None:
             subs.pop(key, None)
         else:
             subs[key] = sub
     r["subscriptions"] = subs
+    if admin_view:
+        drop_unallowed(r, cfg)  # a feature without permission is not shown, so its subscription goes
     if admin and not admin_view:
         allowed = {k: list(v) for k, v in (old.get("allowed") or {}).items()}
         for key, sub in subs.items():
@@ -627,8 +637,6 @@ def save_recipient(ident, form, test_only=False):
             old = own or {"id": uuid.uuid4().hex[:12], "username": ident.user}
         r = recipient_from_form(form, old, cfg, admin_view, ident.admin)
         errors = core.recipient_errors(r, cfg, "Formulár")
-        if admin_view:
-            errors += permission_errors(r, cfg)
         if admin_view and r.get("username"):
             other = find(raw, username=r["username"])
             if other and other.get("id") != r.get("id"):
@@ -700,7 +708,7 @@ def view_users(ident, raw, query):
 <label>Login v Authelia (nepovinné)<br><input type="text" name="username"></label>
 <label>E-mail<br><input type="email" name="email" required></label>
 <label>Meno<br><input type="text" name="name"></label>
-</fieldset><div class="actions"><button type="submit">Pridať</button></div></form>"""
+</fieldset>{allowed_html(resolved(raw), {}, "Moduly a funkcionality")}<div class="actions"><button type="submit">Pridať</button></div></form>"""
     return page(ident, "Používatelia", body, query.get("msg", ""))
 
 
@@ -709,11 +717,13 @@ def add_user(ident, form):
     with config_lock():
         raw = read_raw()
         username = form.get("username", "").strip()
+        cfg = resolved(raw)
         r = {"id": uuid.uuid4().hex[:12], "email": form.get("email", "").strip(),
-             "name": form.get("name", "").strip(), "enabled": True, "subscriptions": {}}
+             "name": form.get("name", "").strip(), "enabled": True, "subscriptions": {},
+             "allowed": allowed_from_form(form, cfg)}
         if username:
             r["username"] = username
-        errors = core.recipient_errors(r, resolved(raw), "Nový používateľ")
+        errors = core.recipient_errors(r, cfg, "Nový používateľ")
         if username and find(raw, username=username):
             errors.append(f"Login {username} už existuje.")
         if errors:
@@ -721,7 +731,9 @@ def add_user(ident, form):
         raw["recipients"].append(r)
         write_raw(raw)
     log.info("recipient added by=%s id=%s email=%s", ident.user, r["id"], r["email"])
-    redirect(f"/admin/user?id={r['id']}", "Používateľ je pridaný. Nastavte mu odber.")
+    if any(r["allowed"].values()):
+        redirect(f"/admin/user?id={r['id']}&tab=odbery", "Používateľ je pridaný. Nastavte mu odber.")
+    redirect(f"/admin/user?id={r['id']}&tab=povolenia", "Používateľ je pridaný. Povoľte mu moduly a funkcionality.")
 
 
 def delete_user(ident, form):
@@ -737,13 +749,18 @@ def delete_user(ident, form):
     redirect("/admin/users", f"Používateľ {r.get('email')} je zmazaný.")
 
 
+def user_label(r):
+    """Return the name of a recipient for the user switch: name, e-mail and the login when there is one."""
+    parts = [r.get("name"), r.get("email"), f"login {r['username']}" if r.get("username") else ""]
+    return " · ".join(p for p in parts if p) or r.get("id", "")
+
+
 def view_user(ident, raw, query):
     require_admin(ident)
     r = find(raw, rid=query.get("id", ""))
     if r is None:
         raise Response("404 Not Found", "Používateľ neexistuje.")
-    switch = options([(x["id"], f"{x.get('username') or '–'} – {x.get('email')}")
-                      for x in raw["recipients"]], r["id"])
+    switch = options([(x["id"], user_label(x)) for x in raw["recipients"]], r["id"])
     body = (f'<form method="get" action="/admin/user"><label>Prepnúť na používateľa<br>'
             f'<select name="id" onchange="this.form.submit()">{switch}</select></label></form>'
             + recipient_form(ident, raw, r, admin_view=True, active=query.get("tab")))
