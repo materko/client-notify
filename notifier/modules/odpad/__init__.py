@@ -10,6 +10,7 @@
 - Every page_check.interval_hours hours the module compares the PDF files on the web page.
 - A changed PDF file causes an e-mail to the admin and to all subscribers of the module.
 - Every run compares the table dates with the PDF data in calendar_data.json.
+- Overrides of the admin (replacement dates from a notice of the municipality) move or cancel single dates.
 - A difference between a table and the PDF data causes one e-mail to the admin.
 - A reminder goes out at any run before the collection time of the subscription (collection_at, default 05:00).
 - A reminder that did not go out before the collection time causes an e-mail to the admin with the reason.
@@ -28,7 +29,7 @@ import urllib.parse
 
 from ... import core
 from ...core import fmt_date, when_words
-from ...ui import (checkbox, esc, mail_html, mail_note, number_field, options, parse_reminders,
+from ...ui import (checkbox, esc, hidden, mail_html, mail_note, number_field, options, parse_reminders,
                    reminder_rows, tabs)
 
 log = logging.getLogger("notifier.odpad")
@@ -402,11 +403,94 @@ def zko_dates(cal, year, area, frequency):
     return out
 
 
-class Schedule:
-    """Dates per year: from a table when one exists, else from calendar_data.json."""
+# ------------------------------------------------------------ overrides ---
 
-    def __init__(self, cal, tables, parse=parse_sheet):
+OVERRIDE_NOTE_MAX = 200
+
+
+def override_types(cal):
+    """Return the waste types an override can move: the collection types of the calendar."""
+    return [t for t in cal["types"] if t in COLLECTION_TYPES]
+
+
+def parse_date(v):
+    """Return the date of an ISO text (2026-12-24), or None for an empty or invalid text."""
+    try:
+        return dt.date.fromisoformat(str(v or "").strip())
+    except ValueError:
+        return None
+
+
+def override_errors(cal, o, who):
+    """Return the errors of one override record (from, to, types, area, note)."""
+    errors = []
+    d_from, d_to = parse_date(o.get("from")), parse_date(o.get("to"))
+    if d_from is None:
+        errors.append(f"{who}: zadajte pôvodný dátum (tvar RRRR-MM-DD)")
+    if o.get("to") not in (None, "") and d_to is None:
+        errors.append(f"{who}: náhradný dátum nemá tvar RRRR-MM-DD")
+    elif o.get("to") in (None, "") and not o.get("cancel"):
+        errors.append(f"{who}: zadajte náhradný dátum alebo označte, že sa vývoz ruší")
+    elif o.get("to") not in (None, "") and o.get("cancel"):
+        errors.append(f"{who}: zadajte iba náhradný dátum, alebo iba zrušenie vývozu")
+    if d_from and d_to and d_from == d_to:
+        errors.append(f"{who}: náhradný dátum je rovnaký ako pôvodný")
+    types = o.get("types")
+    allowed = override_types(cal)
+    if not isinstance(types, list) or not types:
+        errors.append(f"{who}: vyberte aspoň jeden druh odpadu")
+    elif any(t not in allowed for t in types):
+        errors.append(f"{who}: neznámy druh odpadu (povolené: {allowed})")
+    if (o.get("area") or "") not in ("", *cal["zko"]["areas"]):
+        errors.append(f"{who}: neznáma časť obce '{o.get('area')}' (povolené: {sorted(cal['zko']['areas'])})")
+    if not isinstance(o.get("note") or "", str) or len(o.get("note") or "") > OVERRIDE_NOTE_MAX:
+        errors.append(f"{who}: poznámka má najviac {OVERRIDE_NOTE_MAX} znakov")
+    return errors
+
+
+def override_record(o, oid):
+    """Return the stored form of a valid override: to=None means the collection does not take place."""
+    return {"id": oid, "from": parse_date(o["from"]).isoformat(),
+            "to": None if o.get("cancel") or o.get("to") in (None, "") else parse_date(o["to"]).isoformat(),
+            "types": list(o["types"]), "area": o.get("area") or "", "note": (o.get("note") or "").strip()}
+
+
+def override_conflicts(records):
+    """Return the errors of overrides with the same original date, a common type and a common area."""
+    errors = []
+    for i, a in enumerate(records):
+        for b in records[i + 1:]:
+            if (a["from"] == b["from"] and set(a["types"]) & set(b["types"])
+                    and (not a["area"] or not b["area"] or a["area"] == b["area"])):
+                errors.append(f"Náhradné termíny: dátum {a['from']} je zadaný dvakrát pre rovnaký druh odpadu")
+    return errors
+
+
+def new_override_id():
+    return os.urandom(4).hex()
+
+
+def override_applies(o, sub, wtype):
+    """Return True when the override moves this type for this subscription.
+
+    - An override without an area applies to the whole municipality.
+    - An override with an area applies to subscriptions with this area and to subscriptions without an area.
+    """
+    if wtype not in o["types"]:
+        return False
+    area = (sub.get("zko") or {}).get("area")
+    return not o["area"] or not area or o["area"] == area
+
+
+class Schedule:
+    """Dates per year: from a table when one exists, else from calendar_data.json.
+
+    - The overrides of the admin (replacement dates) move or cancel single dates after that.
+    """
+
+    def __init__(self, cal, tables, parse=parse_sheet, overrides=None):
         self.cal = cal
+        self.overrides = [o for o in (overrides or []) if parse_date(o.get("from"))]
         self.tables = {}  # year -> {area: parsed table}
         for key, t in (tables or {}).items():
             try:
@@ -422,7 +506,33 @@ class Schedule:
         return [by_area[area]] if area in by_area else list(by_area.values())
 
     def items(self, sub, wtype, year):
-        """Return [(date, detail)] for one subscription, one type and one year."""
+        """Return [(date, detail)] for one subscription, one type and one year, with the overrides.
+
+        - An override removes its original date and adds the replacement date with a note.
+        - A replacement date in another year than the original date goes to the year of the replacement.
+        - An override does nothing when the subscription has no collection on the original date.
+        """
+        base = self.base_items(sub, wtype, year)
+        rules = [o for o in self.overrides if override_applies(o, sub, wtype)]
+        if not rules:
+            return base
+        moved = {parse_date(o["from"]) for o in rules}
+        out = [(d, detail) for d, detail in base if d not in moved]
+        by_year = {year: base}
+        for o in rules:
+            d_from, d_to = parse_date(o["from"]), parse_date(o.get("to"))
+            if d_to is None or d_to.year != year:
+                continue
+            if d_from.year not in by_year:
+                by_year[d_from.year] = self.base_items(sub, wtype, d_from.year)
+            for d, detail in by_year[d_from.year]:
+                if d == d_from and all(x != d_to for x, _ in out):
+                    note = f"náhradný termín za {fmt_date(d_from)}"
+                    out.append((d_to, f"{detail}; {note}" if detail else note))
+        return sorted(out)
+
+    def base_items(self, sub, wtype, year):
+        """Return [(date, detail)] for one subscription, one type and one year, without the overrides."""
         src = self._tables_for(sub, year)
         ydata = self.cal["years"].get(str(year)) or {"dates": {}}
         if wtype == "zko":
@@ -465,7 +575,7 @@ def load_schedule(settings):
     cal = load_calendar(settings)
     sc = settings["sheets"]
     cache = core.load_json_or_empty(sc["cache_file"]) if sc.get("enabled", True) else {}
-    return Schedule(cal, cache.get("tables", {}), obec_of(settings).parse)
+    return Schedule(cal, cache.get("tables", {}), obec_of(settings).parse, settings.get("overrides"))
 
 
 def page_url_of(settings):
@@ -1225,7 +1335,74 @@ def feature_form_parse(cal, form, old_sub, prefix):
     return sub
 
 
-def feature_settings_html(settings, form, prefix):
+OVERRIDE_NEW_ROWS = 2  # empty rows for new overrides in the admin form
+
+
+def obec_calendar(key, settings):
+    """Return the calendar JSON of a municipality from raw or resolved feature settings."""
+    path = settings.get("calendar_file")
+    if not path or not os.path.isabs(path):
+        path = os.path.join(HERE, OBCE[key].calendar_name)
+    return load_calendar({"calendar_file": path})
+
+
+def overrides_html(cal, settings, form, prefix):
+    """Return the admin rows of the overrides of one municipality: the stored ones and empty rows."""
+    stored = sorted(settings.get("overrides") or [], key=lambda o: (o.get("from", ""), o.get("id", "")))
+    submitted = prefix + "ov_count" in form
+    rows = stored + [None] * OVERRIDE_NEW_ROWS
+    areas = [("", "Celá obec")] + [(k, a["name"]) for k, a in cal["zko"]["areas"].items()]
+    out = []
+    for i, o in enumerate(rows):
+        p = f"{prefix}ov{i}_"
+        o = o or {}
+
+        def val(name, current):
+            return esc(form.get(p + name, current))
+
+        def checked(name, current):
+            return (p + name in form) if submitted else current
+
+        types = "".join(checkbox(f"{p}t_{t}", cal.get("short_names", {}).get(t, t),
+                                 checked(f"t_{t}", t in (o.get("types") or [])))
+                        for t in override_types(cal))
+        legend = f"Termín {fmt_date(parse_date(o['from']))}" if parse_date(o.get("from")) else "Nový náhradný termín"
+        delete = checkbox(p + "del", "Zmazať tento termín", checked("del", False)) if o else ""
+        out.append(f"""<fieldset><legend>{esc(legend)}</legend>{hidden(p + "id", o.get("id", ""))}
+<label>Pôvodný dátum<br><input type="date" name="{p}from" value="{val("from", o.get("from") or "")}"></label>
+<label>Náhradný dátum<br><input type="date" name="{p}to" value="{val("to", o.get("to") or "")}"></label>
+{checkbox(p + "cancel", "Vývoz sa ruší (bez náhradného dátumu)", checked("cancel", bool(o) and o.get("to") is None))}
+<label>Časť obce<br><select name="{p}area">{options(areas, form.get(p + "area", o.get("area", "")))}</select></label>
+<div>Druh odpadu<br>{types}</div>
+<label>Poznámka (napríklad odkaz na oznam obce)<br><input type="text" name="{p}note" maxlength="{OVERRIDE_NOTE_MAX}" value="{val("note", o.get("note", ""))}"></label>
+{delete}</fieldset>""")
+    return (f'<fieldset><legend>Náhradné termíny</legend>{hidden(prefix + "ov_count", len(rows))}'
+            '<p class="muted">Náhradný termín presunie vývoz z pôvodného dátumu na nový dátum. '
+            'Platí pre pripomienky, mobil, kalendár aj pozvánky. Prázdny riadok sa neuloží.</p>'
+            + "".join(out) + "</fieldset>")
+
+
+def overrides_parse(cal, form, prefix, title, errors):
+    """Return the overrides of one municipality from the admin form. Append error texts to errors."""
+    records = []
+    for i in range(int(form.get(prefix + "ov_count") or 0)):
+        p = f"{prefix}ov{i}_"
+        o = {"from": form.get(p + "from", "").strip(), "to": form.get(p + "to", "").strip(),
+             "cancel": p + "cancel" in form, "area": form.get(p + "area", ""),
+             "types": [t for t in override_types(cal) if f"{p}t_{t}" in form],
+             "note": form.get(p + "note", "")}
+        if p + "del" in form or not (o["from"] or o["to"] or o["cancel"] or o["types"] or o["note"].strip()):
+            continue
+        errs = override_errors(cal, o, f"{title}: náhradný termín {o['from'] or i + 1}")
+        if errs:
+            errors += errs
+            continue
+        records.append(override_record(o, form.get(p + "id") or new_override_id()))
+    errors += [f"{title}: {e}" for e in override_conflicts(records)]
+    return records
+
+
+def feature_settings_html(settings, form, prefix, cal=None):
     """Return the admin inputs of one municipality. Every input name starts with prefix."""
     pc, sh = settings.get("page_check", {}), settings.get("sheets", {})
 
@@ -1236,20 +1413,24 @@ def feature_settings_html(settings, form, prefix):
 {checkbox(prefix + "enabled", "Obec je zapnutá", settings.get("enabled", True))}
 <label>Kontrola PDF každých (hodín)<br><input type="number" name="{prefix}pdf_interval_hours" min="1" max="168" value="{val("pdf_interval_hours", pc.get("interval_hours", 24))}"></label>
 {checkbox(prefix + "sheets_enabled", "Čítať tabuľky obce", sh.get("enabled", True))}
-<label>Stiahnuť tabuľky každých (dní)<br><input type="number" name="{prefix}sheets_interval_days" min="1" max="60" value="{val("sheets_interval_days", sh.get("interval_days", 7))}"></label>"""
+<label>Stiahnuť tabuľky každých (dní)<br><input type="number" name="{prefix}sheets_interval_days" min="1" max="60" value="{val("sheets_interval_days", sh.get("interval_days", 7))}"></label>
+{overrides_html(cal, settings, form, prefix) if cal else ""}"""
 
 
-def feature_settings_parse(form, settings, prefix, title, errors):
+def feature_settings_parse(form, settings, prefix, title, errors, cal=None):
     """Update the raw settings of one municipality from the form. Append error texts to errors."""
     n = len(errors)
     pdf_h = number_field(form, prefix + "pdf_interval_hours", 1, 168, f"{title}: kontrola PDF", errors)
     sheet_d = number_field(form, prefix + "sheets_interval_days", 1, 60, f"{title}: tabuľky", errors)
+    overrides = overrides_parse(cal, form, prefix, title, errors) if cal and prefix + "ov_count" in form else None
     if len(errors) > n:
         return
     settings["enabled"] = prefix + "enabled" in form
     settings.setdefault("page_check", {})["interval_hours"] = pdf_h
     settings.setdefault("sheets", {}).update({"enabled": prefix + "sheets_enabled" in form,
                                               "interval_days": sheet_d})
+    if overrides is not None:
+        settings["overrides"] = overrides
 
 
 def feature_status_rows(settings, state):
@@ -1408,7 +1589,8 @@ class Module(core.Module):
 
     def settings_html(self, settings, form, prefix):
         feats = settings.get("features") or {}
-        items = [(k, o.title, feature_settings_html(feats.get(k) or o.default_settings(), form, f"{prefix}{k}_"),
+        items = [(k, o.title, feature_settings_html(feats.get(k) or o.default_settings(), form, f"{prefix}{k}_",
+                                                    obec_calendar(k, feats.get(k) or {})),
                   "ok" if (feats.get(k) or {}).get("enabled", True) is not False else "off")
                  for k, o in OBCE.items()]
         return tabs(f"{self.key}_settings", items, form.get(f"tab_{self.key}_settings"))
@@ -1417,8 +1599,48 @@ class Module(core.Module):
         settings.pop("collection_at", None)  # the collection time lives in each subscription
         feats = settings.setdefault("features", {})
         for k, o in OBCE.items():
-            feature_settings_parse(form, feats.setdefault(k, o.default_settings()), f"{prefix}{k}_",
-                                   o.title, errors)
+            fs = feats.setdefault(k, o.default_settings())
+            feature_settings_parse(form, fs, f"{prefix}{k}_", o.title, errors, obec_calendar(k, fs))
+
+    # API
+    def api(self, method, parts, body, settings):
+        """Handle /api/odpad/overrides[/<id>]: GET lists, POST adds, DELETE removes one override.
+
+        - settings are the raw module settings. The function changes them in place.
+        - Return (status, JSON object, changed).
+        """
+        if not parts or parts[0] != "overrides" or len(parts) > 2:
+            raise core.ApiError("404 Not Found", "Neznáma cesta. Použite /api/odpad/overrides.")
+        feats = settings.setdefault("features", {})
+        if method == "GET" and len(parts) == 1:
+            return "200 OK", {"overrides": {k: (feats.get(k) or {}).get("overrides") or [] for k in OBCE}}, False
+        if method == "POST" and len(parts) == 1:
+            if not isinstance(body, dict):
+                raise core.ApiError("400 Bad Request", "Telo požiadavky musí byť objekt JSON.")
+            key = body.get("obec")
+            if key not in OBCE:
+                raise core.ApiError("400 Bad Request", f"Neznáma obec '{key}' (povolené: {sorted(OBCE)}).")
+            fs = feats.setdefault(key, OBCE[key].default_settings())
+            cal = obec_calendar(key, fs)
+            errors = override_errors(cal, body, "override")
+            if errors:
+                raise core.ApiError("400 Bad Request", "; ".join(errors))
+            rec = override_record(body, new_override_id())
+            records = (fs.get("overrides") or []) + [rec]
+            errors = override_conflicts(records)
+            if errors:
+                raise core.ApiError("409 Conflict", "; ".join(errors))
+            fs["overrides"] = records
+            return "201 Created", {"obec": key, "override": rec}, True
+        if method == "DELETE" and len(parts) == 2:
+            for k in OBCE:
+                records = (feats.get(k) or {}).get("overrides") or []
+                kept = [o for o in records if o.get("id") != parts[1]]
+                if len(kept) < len(records):
+                    feats[k]["overrides"] = kept
+                    return "200 OK", {"obec": k, "deleted": parts[1]}, True
+            raise core.ApiError("404 Not Found", f"Náhradný termín '{parts[1]}' neexistuje.")
+        raise core.ApiError("405 Method Not Allowed", "Povolené sú GET a POST na /overrides, DELETE na /overrides/<id>.")
 
     def status_rows(self, cfg, state):
         settings = cfg["modules"][self.key]

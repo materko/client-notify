@@ -35,6 +35,7 @@
 
 - Admin vidí v menu Logy posledných 40 notifikácií: čas, spôsob, príjemcu, predmet a stav.
 - Záznam vzniká pri pripomienke e-mailom, notifikácii do mobilu, pozvánke do kalendára a e-maile adminovi, aj pri zlyhaní.
+- Každá zmena cez API má záznam so spôsobom „API“: metóda, cesta a telo požiadavky.
 - Záznamy sú v `state.json` pod `history`, aplikácia drží posledných 200.
 - Testovacie e-maily a skúšobné notifikácie z webu v logoch nie sú.
 
@@ -58,6 +59,7 @@ Adresár `./data` (`/data` v kontajneri, vlastník UID 10001) obsahuje:
 | `smtp_password` | Heslo SMTP. Web UI ho nikdy nezobrazí. |
 | `state.json` | Čas posledného behu a stav každého modulu v `modules.<modul>`. |
 | `web_secret` | Kľúč pre ochranu formulárov (CSRF). |
+| `api_token` | Token API. Bez súboru je API vypnuté. Web UI ho nikdy nezobrazí. |
 | `<modul>/` | Súbory modulu, napríklad `odpad/sheets_cache.json`. |
 
 ## Konfigurácia
@@ -177,6 +179,21 @@ access_control:
 - Log aplikácie zapisuje cestu ako `/cal/***`. Prístupový log Traefiku token obsahuje, ak ho zapisuje.
 - Kanál kalendár nemá kontrolu zmeškaných pripomienok, lebo aplikácia nevie, kedy kalendár upozornil.
 
+### API
+
+- API mení údaje modulov bez prihlásenia cez Authelia, napríklad náhradné termíny modulu odpad.
+- Cesta je `/api/<modul>/...`. Telo požiadavky aj odpoveď sú JSON.
+- Admin uloží token v Nastavenia → API. Token má aspoň 32 znakov, napríklad z príkazu `openssl rand -hex 32`.
+- Bez tokenu je API vypnuté a každá požiadavka dostane 404.
+- Každá požiadavka posiela hlavičku `Authorization: Bearer <token>`. Chýbajúci alebo nesprávny token dostane 401.
+- Aplikácia porovná token v konštantnom čase a nezapíše ho do logu.
+- Router `notifier-api` v `compose.yml` púšťa cestu `/api/` bez Authelia.
+- Middleware `notifier-api-ip` (ipAllowList) pustí iba lokálnu sieť a VPN. Upravte `sourcerange` podľa svojej siete.
+- Keď je pred Traefikom ďalší proxy alebo NAT, Traefik vidí jeho adresu. Nastavte potom `ipstrategy` alebo užší `sourcerange`.
+- Middleware `notifier-api-rate` (rateLimit) obmedzí počet požiadaviek.
+- Každá zmena uloží `config.json`, zapíše záznam do Logy a spustí synchronizáciu pozvánok.
+- Rozhranie modulu odpad je v [`notifier/modules/odpad/README.md`](notifier/modules/odpad/README.md#náhradné-termíny).
+
 ## Inštalácia
 
 1. Skopírujte repozitár na hostiteľa.
@@ -234,6 +251,7 @@ access_control:
 | `upcoming` | Najbližšie udalosti odberu pre Web UI, `--list` a testovací e-mail. |
 | `form_html`, `form_parse` | Formulár odberu vo Web UI. |
 | `settings_html`, `settings_parse`, `status_rows` | Nastavenia a stav modulu na stránke admina. |
+| `api` | Požiadavky na `/api/<modul>/...`. Vráti `(status, JSON, zmena)`, chybu oznámi výnimkou `core.ApiError`. |
 
 - `core.due_reminder` vypočíta, ktorá pripomienka je teraz na rade.
 - `ui.reminder_rows` a `ui.parse_reminders` dajú modulu rovnakú tabuľku pripomienok.

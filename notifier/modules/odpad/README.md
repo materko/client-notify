@@ -13,6 +13,7 @@
 
 1. Tabuľka obce na daný rok a oblasť, ak ju modul aspoň raz stiahol.
 2. Záložný súbor obce (`calendar_data.json`, `zohor_data.json`), ak tabuľka na daný rok neexistuje.
+3. Náhradné termíny admina presunú alebo zrušia jednotlivé dátumy z bodu 1 alebo 2.
 
 - Modul sťahuje tabuľky každých N dní (Web UI → Nastavenia → obec, predvolene 7).
 - Keď sťahovanie zlyhá, modul používa lokálnu kópiu a skúsi to znova o 24 hodín.
@@ -91,6 +92,47 @@
     }
   }
 }
+```
+
+## Náhradné termíny
+
+- Obec niekedy oznámi náhradné termíny iba v novinke, napríklad cez sviatky. Tabuľka ani PDF ich nemajú.
+- Admin zadá náhradný termín v Nastavenia → Moduly → obec → Náhradné termíny, alebo cez API.
+- Náhradný termín má pôvodný dátum, náhradný dátum, druhy odpadu, časť obce a poznámku.
+- Bez náhradného dátumu a so zrušením („Vývoz sa ruší“) modul pôvodný termín iba odstráni.
+- Náhradný termín platí pre pripomienky e-mailom, mobil, ICS kalendár, pozvánky a prehľad vo Web UI.
+- Pripomienka pri presunutom termíne má text „náhradný termín za <pôvodný dátum>“.
+- Časť obce prázdna znamená celú obec.
+- Termín s časťou obce platí pre odbery tejto časti a pre odbery bez časti obce.
+- Keď odber v pôvodný dátum nemá vývoz, náhradný termín preň nič nezmení, napríklad F26 v inom týždni.
+- Náhradný dátum môže byť v inom roku ako pôvodný.
+- Dva termíny s rovnakým pôvodným dátumom, druhom odpadu a časťou obce formulár ani API neuloží.
+- Termíny sú v `config.json` v `modules.odpad.features.<obec>.overrides`.
+- Starý termín ostane v zozname, kým ho admin nezmaže. Termín v minulosti už nič nemení.
+
+```json
+"overrides": [
+  {"id": "3f9a0c1b", "from": "2026-12-24", "to": "2026-12-23", "types": ["zko"], "area": "chgrob",
+   "note": "oznam obce 2026-12"},
+  {"id": "7d21e4aa", "from": "2026-12-25", "to": null, "types": ["plast"], "area": "", "note": ""}
+]
+```
+
+### API
+
+| Požiadavka | Účinok |
+|---|---|
+| `GET /api/odpad/overrides` | Zoznam náhradných termínov každej obce. |
+| `POST /api/odpad/overrides` | Pridá jeden termín. Odpoveď `201` obsahuje termín s `id`. |
+| `DELETE /api/odpad/overrides/<id>` | Zmaže termín. |
+
+- Telo `POST`: `obec`, `from`, `to` alebo `"cancel": true`, `types`, voliteľne `area` a `note`.
+- Chybný termín dostane `400`, termín v konflikte so starým dostane `409`. Odpoveď má text chyby v `error`.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"obec": "chorvatsky_grob", "from": "2026-12-24", "to": "2026-12-23", "types": ["zko"], "area": "chgrob"}' \
+  https://client-notify.example.com/api/odpad/overrides
 ```
 
 ## Zmena PDF

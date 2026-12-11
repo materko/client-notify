@@ -505,6 +505,14 @@ class RunContext:
         record(self.history, self.now, "admin", self.admin_email, subject)
 
 
+class ApiError(Exception):
+    """An API request of a module failed. status is the HTTP status line, for example "400 Bad Request"."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
 class Module:
     """Base class of a notification module. A module overrides the methods it needs.
 
@@ -591,3 +599,12 @@ class Module:
     def status_rows(self, cfg, state):
         """Return [(label, text)] for the status table on the admin page."""
         return []
+
+    # API
+    def api(self, method, parts, body, settings):
+        """Handle a request to /api/<key>/<parts>. Return (status, JSON object, changed).
+
+        - body is the parsed JSON body or None. settings are the raw module settings.
+        - changed=True makes the web UI save the config. An error raises ApiError.
+        """
+        raise ApiError("404 Not Found", "Modul nemá API.")

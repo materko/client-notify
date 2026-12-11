@@ -2479,3 +2479,354 @@ class OdpadTabsTests(unittest.TestCase):
         settings = odpad.Module().default_settings()
         html = odpad.Module().settings_html(settings, {"tab_odpad_settings": "zohor"}, "m_odpad_")
         self.assertIn('id="tab_odpad_settings_zohor" value="zohor" checked', html)
+
+
+# ------------------------------------------------------------- overrides
+
+GROB = "chorvatsky_grob"
+
+
+def ov(frm, to, types=("zko",), area="", note="", oid="x1"):
+    return {"id": oid, "from": frm, "to": to, "types": list(types), "area": area, "note": note}
+
+
+class OverrideScheduleTests(unittest.TestCase):
+    """Schedule.items with the replacement dates (overrides) of the admin."""
+
+    def setUp(self):
+        self.cal = core.load_json(MIN_CAL_FILE)
+        self.tables = {"2026|chgrob": {"url": "x", "csv": read_fixture("sheet_chgrob_2026_v1.csv")}}
+        self.sub = {"zko": {"area": "chgrob", "frequency": "F52"}}
+
+    def sched(self, *overrides):
+        return odpad.Schedule(self.cal, self.tables, overrides=list(overrides))
+
+    def test_moves_the_date_and_adds_a_note(self):
+        items = self.sched(ov("2026-12-24", "2026-12-23")).items(self.sub, "zko", 2026)
+        dates = [d for d, _ in items]
+        self.assertIn(dt.date(2026, 12, 23), dates)
+        self.assertNotIn(dt.date(2026, 12, 24), dates)
+        self.assertEqual(dict(items)[dt.date(2026, 12, 23)], "náhradný termín za štvrtok 24.12.2026")
+
+    def test_keeps_the_detail_of_the_original_date(self):
+        sched = odpad.Schedule(self.cal, {}, overrides=[ov("2026-12-10", "2026-12-12", types=("bio",))])
+        sched.base_items = lambda sub, wtype, year: [(dt.date(2026, 12, 10), "text")] if year == 2026 else []
+        self.assertEqual(sched.items({}, "bio", 2026),
+                         [(dt.date(2026, 12, 12), "text; náhradný termín za štvrtok 10.12.2026")])
+
+    def test_without_overrides_items_equal_base_items(self):
+        sched = self.sched()
+        self.assertEqual(sched.items(self.sub, "zko", 2026), sched.base_items(self.sub, "zko", 2026))
+
+    def test_other_area_is_not_moved(self):
+        items = self.sched(ov("2026-12-24", "2026-12-23", area="cvoda")).items(self.sub, "zko", 2026)
+        self.assertIn(dt.date(2026, 12, 24), [d for d, _ in items])
+
+    def test_same_area_is_moved(self):
+        items = self.sched(ov("2026-12-24", "2026-12-23", area="chgrob")).items(self.sub, "zko", 2026)
+        self.assertNotIn(dt.date(2026, 12, 24), [d for d, _ in items])
+
+    def test_subscription_without_area_gets_an_area_override(self):
+        o = ov("2026-12-10", "2026-12-09", types=("bio",), area="cvoda")
+        sched = odpad.Schedule(self.cal, {}, overrides=[o])
+        self.assertEqual(sched.items({}, "bio", 2026), [(dt.date(2026, 12, 9), "náhradný termín za štvrtok 10.12.2026")])
+
+    def test_other_type_is_not_moved(self):
+        items = self.sched(ov("2026-12-24", "2026-12-23", types=("plast",))).items(self.sub, "zko", 2026)
+        self.assertIn(dt.date(2026, 12, 24), [d for d, _ in items])
+
+    def test_cancel_removes_the_date(self):
+        items = self.sched(ov("2026-12-24", None)).items(self.sub, "zko", 2026)
+        dates = [d for d, _ in items]
+        self.assertNotIn(dt.date(2026, 12, 24), dates)
+        self.assertNotIn(dt.date(2026, 12, 23), dates)
+
+    def test_no_collection_on_the_original_date_adds_nothing(self):
+        items = self.sched(ov("2026-12-25", "2026-12-27")).items(self.sub, "zko", 2026)
+        self.assertNotIn(dt.date(2026, 12, 27), [d for d, _ in items])
+
+    def test_replacement_on_an_existing_date_gives_no_duplicate(self):
+        items = self.sched(ov("2026-12-24", "2026-12-17")).items(self.sub, "zko", 2026)
+        self.assertEqual([d for d, _ in items].count(dt.date(2026, 12, 17)), 1)
+
+    def test_replacement_in_the_next_year(self):
+        sched = self.sched(ov("2026-12-31", "2027-01-02"))
+        self.assertNotIn(dt.date(2026, 12, 31), [d for d, _ in sched.items(self.sub, "zko", 2026)])
+        self.assertIn((dt.date(2027, 1, 2), "náhradný termín za štvrtok 31.12.2026"),
+                      sched.items(self.sub, "zko", 2027))
+
+    def test_replacement_in_the_previous_year(self):
+        sched = self.sched(ov("2027-01-07", "2026-12-30"))
+        self.assertIn(dt.date(2026, 12, 30), [d for d, _ in sched.items(self.sub, "zko", 2026)])
+        self.assertNotIn(dt.date(2027, 1, 7), [d for d, _ in sched.items(self.sub, "zko", 2027)])
+
+    def test_override_without_a_valid_from_is_ignored(self):
+        sched = self.sched({"from": "bad", "to": "2026-12-23", "types": ["zko"], "area": ""})
+        self.assertEqual(sched.overrides, [])
+
+    def test_load_schedule_takes_the_overrides_of_the_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp, sheets_enabled=False)
+            fs = cfg["modules"]["odpad"]["features"][GROB]
+            fs["overrides"] = [ov("2026-12-24", "2026-12-23")]
+            sched = odpad.load_schedule(fs)
+            self.assertEqual(len(sched.overrides), 1)
+
+    def test_upcoming_shows_the_replacement_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp, sheets_enabled=False)
+            fs = cfg["modules"]["odpad"]["features"][GROB]
+            fs["overrides"] = [ov("2026-12-24", "2026-12-23")]
+            sub = {"types": ["zko"], "zko": {"area": "chgrob", "frequency": "F52"},
+                   "reminders": [{"days_before": 1, "at": "18:00"}]}
+            rows = odpad.feature_upcoming(fs, sub, dt.date(2026, 12, 20), 7)
+            self.assertEqual([d for d, *_ in rows], [dt.date(2026, 12, 23)])
+            self.assertIn("náhradný termín za štvrtok 24.12.2026", rows[0][1])
+
+
+class OverrideValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.cal = core.load_json(MIN_CAL_FILE)
+
+    def errs(self, **o):
+        base = {"from": "2026-12-24", "to": "2026-12-23", "types": ["zko"], "area": "", "note": ""}
+        base.update(o)
+        return odpad.override_errors(self.cal, base, "t")
+
+    def test_valid_move(self):
+        self.assertEqual(self.errs(), [])
+
+    def test_valid_cancel(self):
+        self.assertEqual(self.errs(to=None, cancel=True), [])
+
+    def test_missing_from(self):
+        self.assertIn("pôvodný dátum", self.errs(**{"from": ""})[0])
+
+    def test_bad_to(self):
+        self.assertIn("náhradný dátum nemá tvar", self.errs(to="24.12.2026")[0])
+
+    def test_neither_to_nor_cancel(self):
+        self.assertIn("vývoz ruší", self.errs(to="")[0])
+
+    def test_both_to_and_cancel(self):
+        self.assertIn("iba zrušenie", self.errs(cancel=True)[0])
+
+    def test_same_dates(self):
+        self.assertIn("rovnaký", self.errs(to="2026-12-24")[0])
+
+    def test_no_types(self):
+        self.assertIn("aspoň jeden", self.errs(types=[])[0])
+        self.assertIn("aspoň jeden", self.errs(types="zko")[0])
+
+    def test_unknown_type(self):
+        self.assertIn("neznámy druh", self.errs(types=["seko"])[0])
+
+    def test_unknown_area(self):
+        self.assertIn("neznáma časť", self.errs(area="mars")[0])
+
+    def test_long_note(self):
+        self.assertIn("poznámka", self.errs(note="x" * 201)[0])
+        self.assertIn("poznámka", self.errs(note=5)[0])
+
+    def test_override_types_are_collection_types(self):
+        self.assertEqual(odpad.override_types(self.cal), ["zko", "bio", "ku", "plast", "papier", "papier_1100l"])
+
+    def test_parse_date(self):
+        self.assertEqual(odpad.parse_date(" 2026-12-24 "), dt.date(2026, 12, 24))
+        self.assertIsNone(odpad.parse_date(""))
+        self.assertIsNone(odpad.parse_date(None))
+        self.assertIsNone(odpad.parse_date("x"))
+
+    def test_record_of_a_move_and_a_cancel(self):
+        o = {"from": "2026-12-24", "to": "2026-12-23", "types": ["zko"], "note": " oznam "}
+        self.assertEqual(odpad.override_record(o, "a"), ov("2026-12-24", "2026-12-23", note="oznam", oid="a"))
+        o = {"from": "2026-12-24", "to": "", "cancel": True, "types": ["zko"], "area": "cvoda"}
+        self.assertEqual(odpad.override_record(o, "b")["to"], None)
+        self.assertEqual(odpad.override_record(o, "b")["area"], "cvoda")
+
+    def test_conflicts(self):
+        a = ov("2026-12-24", "2026-12-23", area="chgrob")
+        self.assertEqual(odpad.override_conflicts([a, ov("2026-12-24", "2026-12-22", area="cvoda")]), [])
+        self.assertEqual(odpad.override_conflicts([a, ov("2026-12-24", "2026-12-22", types=("plast",))]), [])
+        self.assertEqual(len(odpad.override_conflicts([a, ov("2026-12-24", "2026-12-22")])), 1)
+        self.assertEqual(len(odpad.override_conflicts([a, ov("2026-12-24", "2026-12-22", area="chgrob")])), 1)
+
+    def test_new_ids_differ(self):
+        self.assertNotEqual(odpad.new_override_id(), odpad.new_override_id())
+
+    def test_override_applies(self):
+        o = ov("2026-12-24", "2026-12-23", area="chgrob")
+        self.assertTrue(odpad.override_applies(o, {"zko": {"area": "chgrob"}}, "zko"))
+        self.assertTrue(odpad.override_applies(o, {}, "zko"))
+        self.assertFalse(odpad.override_applies(o, {"zko": {"area": "cvoda"}}, "zko"))
+        self.assertFalse(odpad.override_applies(o, {"zko": {"area": "chgrob"}}, "plast"))
+
+
+class OverrideFormTests(unittest.TestCase):
+    P = "m_odpad_chorvatsky_grob_"
+
+    def setUp(self):
+        self.cal = core.load_json(MIN_CAL_FILE)
+
+    def row(self, i, **v):
+        return {f"{self.P}ov{i}_{k}": val for k, val in v.items()}
+
+    def test_obec_calendar_uses_the_module_file_for_raw_settings(self):
+        cal = odpad.obec_calendar(GROB, {})
+        self.assertIn("cvoda", cal["zko"]["areas"])
+        self.assertIs(odpad.obec_calendar(GROB, {"calendar_file": MIN_CAL_FILE}), odpad.load_calendar({"calendar_file": MIN_CAL_FILE}))
+        self.assertIs(odpad.obec_calendar(GROB, {"calendar_file": "relative.json"}), cal)
+
+    def test_html_has_stored_and_empty_rows(self):
+        settings = {"overrides": [ov("2026-12-24", "2026-12-23", note="oznam")]}
+        html = odpad.overrides_html(self.cal, settings, {}, self.P)
+        self.assertIn("Náhradné termíny", html)
+        self.assertIn(f'name="{self.P}ov_count" value="3"', html)
+        self.assertIn("Termín štvrtok 24.12.2026", html)
+        self.assertEqual(html.count("Nový náhradný termín"), 2)
+        self.assertIn('value="2026-12-23"', html)
+        self.assertIn(f'name="{self.P}ov0_t_zko" checked', html)
+        self.assertIn(f'name="{self.P}ov0_del"', html)
+        self.assertNotIn(f'name="{self.P}ov1_del"', html)
+        self.assertIn('value="x1"', html)
+
+    def test_html_shows_a_cancel_as_checked(self):
+        html = odpad.overrides_html(self.cal, {"overrides": [ov("2026-12-24", None)]}, {}, self.P)
+        self.assertIn(f'name="{self.P}ov0_cancel" checked', html)
+
+    def test_html_takes_the_values_of_a_submitted_form(self):
+        form = {f"{self.P}ov_count": "2", **self.row(0, **{"from": "2026-12-31", "to": "2026-12-30", "t_plast": "on"})}
+        html = odpad.overrides_html(self.cal, {}, form, self.P)
+        self.assertIn('value="2026-12-31"', html)
+        self.assertIn(f'name="{self.P}ov0_t_plast" checked', html)
+        self.assertNotIn(f'name="{self.P}ov0_t_zko" checked', html)
+
+    def test_parse_skips_empty_and_deleted_rows_and_keeps_the_id(self):
+        form = {f"{self.P}ov_count": "3",
+                **self.row(0, id="keep", **{"from": "2026-12-24", "to": "2026-12-23", "t_zko": "on", "area": "chgrob"}),
+                **self.row(1, id="gone", **{"from": "2026-12-31", "to": "2026-12-30", "t_zko": "on", "del": "on"}),
+                **self.row(2, **{"from": "", "to": "", "area": "", "note": " "})}
+        errors = []
+        out = odpad.overrides_parse(self.cal, form, self.P, "Grob", errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(out, [ov("2026-12-24", "2026-12-23", area="chgrob", oid="keep")])
+
+    def test_parse_gives_a_new_id_and_errors(self):
+        form = {f"{self.P}ov_count": "2",
+                **self.row(0, **{"from": "2026-12-24", "cancel": "on", "t_zko": "on"}),
+                **self.row(1, **{"from": "2026-12-25", "to": "2026-12-27"})}
+        errors = []
+        out = odpad.overrides_parse(self.cal, form, self.P, "Grob", errors)
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0]["id"])
+        self.assertIsNone(out[0]["to"])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Grob: náhradný termín 2026-12-25", errors[0])
+
+    def test_parse_reports_conflicts(self):
+        form = {f"{self.P}ov_count": "2",
+                **self.row(0, **{"from": "2026-12-24", "to": "2026-12-23", "t_zko": "on"}),
+                **self.row(1, **{"from": "2026-12-24", "to": "2026-12-22", "t_zko": "on"})}
+        errors = []
+        odpad.overrides_parse(self.cal, form, self.P, "Grob", errors)
+        self.assertIn("dvakrát", errors[0])
+
+    def base_form(self, **extra):
+        return {f"{self.P}pdf_interval_hours": "24", f"{self.P}sheets_interval_days": "7", **extra}
+
+    def test_settings_parse_without_rows_keeps_the_overrides(self):
+        settings = {"overrides": [ov("2026-12-24", "2026-12-23")]}
+        odpad.feature_settings_parse(self.base_form(), settings, self.P, "Grob", [], self.cal)
+        self.assertEqual(len(settings["overrides"]), 1)
+
+    def test_settings_parse_with_rows_replaces_the_overrides(self):
+        settings = {"overrides": [ov("2026-12-24", "2026-12-23")]}
+        form = self.base_form(**{f"{self.P}ov_count": "1", **self.row(0, id="x1", **{"from": "2026-12-24", "to": "2026-12-23", "t_zko": "on", "del": "on"})})
+        odpad.feature_settings_parse(form, settings, self.P, "Grob", [], self.cal)
+        self.assertEqual(settings["overrides"], [])
+
+    def test_settings_parse_with_an_error_changes_nothing(self):
+        settings = {"overrides": [ov("2026-12-24", "2026-12-23")]}
+        form = self.base_form(**{f"{self.P}ov_count": "1", **self.row(0, **{"from": "x", "t_zko": "on"})})
+        errors = []
+        odpad.feature_settings_parse(form, settings, self.P, "Grob", errors, self.cal)
+        self.assertTrue(errors)
+        self.assertEqual(len(settings["overrides"]), 1)
+
+    def test_module_settings_html_and_parse_have_the_override_rows(self):
+        m = odpad.Module()
+        settings = m.default_settings()
+        html = m.settings_html(settings, {}, "m_odpad_")
+        self.assertIn("m_odpad_zohor_ov_count", html)
+        form = {f"m_odpad_{k}_{n}": v for k in odpad.OBCE
+                for n, v in (("pdf_interval_hours", "24"), ("sheets_interval_days", "7"), ("ov_count", "1"))}
+        form.update({"m_odpad_zohor_ov0_from": "2026-12-24", "m_odpad_zohor_ov0_to": "2026-12-23",
+                     "m_odpad_zohor_ov0_t_plast": "on"})
+        errors = []
+        m.settings_parse(form, settings, "m_odpad_", errors)
+        self.assertEqual(errors, [])
+        self.assertEqual(settings["features"]["zohor"]["overrides"][0]["types"], ["plast"])
+        self.assertEqual(settings["features"][GROB]["overrides"], [])
+
+
+class OverrideApiTests(unittest.TestCase):
+    def setUp(self):
+        self.m = odpad.Module()
+        self.settings = self.m.default_settings()
+
+    def post(self, **body):
+        return self.m.api("POST", ["overrides"], body, self.settings)
+
+    def test_get_lists_all_municipalities(self):
+        status, obj, changed = self.m.api("GET", ["overrides"], None, self.settings)
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(obj, {"overrides": {GROB: [], "zohor": []}})
+        self.assertFalse(changed)
+
+    def test_post_adds_an_override(self):
+        status, obj, changed = self.post(obec=GROB, **{"from": "2026-12-24", "to": "2026-12-23"},
+                                         types=["zko"], area="chgrob", note="oznam")
+        self.assertEqual(status, "201 Created")
+        self.assertTrue(changed)
+        self.assertEqual(obj["override"]["to"], "2026-12-23")
+        self.assertEqual(self.settings["features"][GROB]["overrides"], [obj["override"]])
+
+    def test_post_cancel(self):
+        _, obj, _ = self.post(obec=GROB, **{"from": "2026-12-24"}, cancel=True, types=["zko"])
+        self.assertIsNone(obj["override"]["to"])
+
+    def test_post_errors(self):
+        for body, status in (({"obec": "mars"}, "400 Bad Request"),
+                             ({"obec": GROB, "from": "x", "to": "2026-12-23", "types": ["zko"]}, "400 Bad Request")):
+            with self.assertRaises(core.ApiError) as e:
+                self.post(**body)
+            self.assertEqual(e.exception.status, status)
+        with self.assertRaises(core.ApiError) as e:
+            self.m.api("POST", ["overrides"], ["not", "a", "dict"], self.settings)
+        self.assertEqual(e.exception.status, "400 Bad Request")
+
+    def test_post_conflict(self):
+        self.post(obec=GROB, **{"from": "2026-12-24", "to": "2026-12-23"}, types=["zko"])
+        with self.assertRaises(core.ApiError) as e:
+            self.post(obec=GROB, **{"from": "2026-12-24", "to": "2026-12-22"}, types=["zko"])
+        self.assertEqual(e.exception.status, "409 Conflict")
+        self.assertEqual(len(self.settings["features"][GROB]["overrides"]), 1)
+
+    def test_delete(self):
+        _, obj, _ = self.post(obec="zohor", **{"from": "2026-12-24", "to": "2026-12-23"}, types=["plast"])
+        oid = obj["override"]["id"]
+        status, obj, changed = self.m.api("DELETE", ["overrides", oid], None, self.settings)
+        self.assertEqual((status, obj, changed), ("200 OK", {"obec": "zohor", "deleted": oid}, True))
+        self.assertEqual(self.settings["features"]["zohor"]["overrides"], [])
+        with self.assertRaises(core.ApiError) as e:
+            self.m.api("DELETE", ["overrides", oid], None, self.settings)
+        self.assertEqual(e.exception.status, "404 Not Found")
+
+    def test_unknown_path_and_method(self):
+        for method, parts, status in (("GET", [], "404 Not Found"), ("GET", ["x"], "404 Not Found"),
+                                      ("GET", ["overrides", "a", "b"], "404 Not Found"),
+                                      ("PUT", ["overrides"], "405 Method Not Allowed"),
+                                      ("DELETE", ["overrides"], "405 Method Not Allowed")):
+            with self.assertRaises(core.ApiError) as e:
+                self.m.api(method, parts, None, self.settings)
+            self.assertEqual(e.exception.status, status, (method, parts))

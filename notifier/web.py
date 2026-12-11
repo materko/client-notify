@@ -1021,7 +1021,7 @@ def view_user(ident, raw, query):
 
 LOG_ROWS = 40
 LOG_CHANNELS = {"email": ("E-mail", "#1d4ed8"), "push": ("Mobil", "#7c3aed"), "invite": ("Pozvánka", "#0f766e"),
-                "admin": ("Admin", "#c2410c")}
+                "admin": ("Admin", "#c2410c"), "api": ("API", "#4d7c0f")}
 
 
 def log_time(v):
@@ -1070,6 +1070,7 @@ def view_settings(ident, raw, query, errors=(), form=None):
     smtp = raw.get("smtp", {})
     has_pw = bool(cfg["smtp"].get("password_file")) and os.path.exists(cfg["smtp"]["password_file"])
     has_ntfy_token = os.path.exists(cfg["ntfy"]["token_file"])
+    has_api_token = bool(api_token())
     state = core.load_json_or_empty(cfg["state_file"])
     f = form or {}
 
@@ -1106,9 +1107,17 @@ def view_settings(ident, raw, query, errors=(), form=None):
 {checkbox("ntfy_token_clear", "Zmazať token", False)}
 <p class="muted">Server ntfy.sh je verejný: vidí text upozornení. Téma každého používateľa je tajná a náhodná.</p>
 </fieldset>"""
+    api_html = f"""<fieldset><legend>API</legend>
+<p class="muted">API mení údaje modulov bez prihlásenia cez Authelia, napríklad náhradné termíny odpadu
+(<code>/api/odpad/overrides</code>). Bez tokenu je API vypnuté. Každá požiadavka posiela hlavičku
+<code>Authorization: Bearer &lt;token&gt;</code>. Token vytvorte napríklad príkazom <code>openssl rand -hex 32</code>.</p>
+<label>Token API {"(uložený, prázdne pole = nemeniť)" if has_api_token else "(nie je uložený, API je vypnuté)"}<br><input type="password" name="api_token" autocomplete="off" minlength="{API_TOKEN_MIN}"></label>
+{checkbox("api_token_clear", "Zmazať token a vypnúť API", False)}
+</fieldset>"""
     items = [("stav", "Stav", f'<div class="table-wrap"><table class="kv">{status_html}</table></div>', ""),
              ("vseobecne", "Všeobecné", general, ""), ("smtp", "SMTP", smtp_html, "ok" if smtp.get("host") else "off"),
-             ("moduly", "Moduly", modules, ""), ("mobil", "Mobil", ntfy_html, "")]
+             ("moduly", "Moduly", modules, ""), ("mobil", "Mobil", ntfy_html, ""),
+             ("api", "API", api_html, "ok" if has_api_token else "off")]
     active = f.get("tab_settings") or query.get("tab")
     body = f"""<form method="post" action="/admin/settings" data-guard>{hidden("csrf", csrf_token(ident.user))}
 {tabs("settings", items, active)}
@@ -1136,6 +1145,9 @@ def save_settings(ident, form):
         ntfy_server = (form.get("ntfy_server", "").strip() or core.NTFY_SERVER).rstrip("/")
         if not ntfy_server.startswith(("http://", "https://")):
             errors.append("Server ntfy musí začínať http:// alebo https://.")
+        new_api_token = form.get("api_token", "").strip()
+        if new_api_token and (len(new_api_token) < API_TOKEN_MIN or not re.fullmatch(r"[\x21-\x7e]+", new_api_token)):
+            errors.append(f"Token API musí mať aspoň {API_TOKEN_MIN} znakov bez medzier a diakritiky.")
         mods = raw.setdefault("modules", {})
         for k, m in MODULES.items():
             settings = mods.setdefault(k, m.default_settings())
@@ -1165,6 +1177,10 @@ def save_settings(ident, form):
             write_secret_file(token_path, form["ntfy_token"])
         elif "ntfy_token_clear" in form and os.path.exists(token_path):
             os.remove(token_path)
+        if new_api_token:
+            write_secret_file(API_TOKEN_FILE, new_api_token)
+        elif "api_token_clear" in form and os.path.exists(API_TOKEN_FILE):
+            os.remove(API_TOKEN_FILE)
         write_raw(raw)
     log.info("settings saved by=%s", ident.user)
     sync_invites_later(raw, raw["recipients"])
@@ -1183,6 +1199,89 @@ def admin_test_mail(ident, form):
         log.error("admin test mail failed: %s", e)
         raise Response("502 Bad Gateway", f"E-mail sa nepodarilo odoslať: {e}")
     redirect(with_tab("/admin/settings", form.get("tab_settings")), f"Testovací e-mail odišiel na {raw['admin_email']}.")
+
+
+# ------------------------------------------------------------------- API ---
+
+API_PREFIX = "/api/"
+API_TOKEN_FILE = os.path.join(DATA_DIR, "api_token")
+API_TOKEN_MIN = 32
+
+
+def api_token():
+    """Return the API token from data/api_token, or "" when the API is off."""
+    try:
+        with open(API_TOKEN_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def client_ip(environ):
+    """Return the client address that Traefik sends, else the address of the connection."""
+    fwd = environ.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
+    return environ.get("HTTP_X_REAL_IP") or fwd or environ.get("REMOTE_ADDR", "")
+
+
+def json_response(status, obj, headers=None):
+    return Response(status, json.dumps(obj, ensure_ascii=False), headers, "application/json; charset=utf-8")
+
+
+def record_api_change(raw, what):
+    """Write one API change to the history of state.json (admin Logs). The lock of the hourly run protects it."""
+    cfg = resolved(raw)
+    with core.Lock(cfg["state_file"] + ".lock", wait=True):
+        state = core.load_json_or_empty(cfg["state_file"])
+        core.record(state.setdefault("history", []), dt.datetime.now(ZoneInfo(cfg.get("timezone", "Europe/Bratislava"))),
+                    "api", "API", what)
+        core.trim_history(state)
+        core.save_json(cfg["state_file"], state)
+
+
+def api_request(environ, path, method):
+    """Handle /api/<module>/...: the token in the Authorization header replaces the Authelia login.
+
+    - Without data/api_token the API is off and every request gets 404.
+    - A wrong or missing token gets 401. The token never goes to the log.
+    - A change saves config.json, writes a record to the admin Logs and syncs the invitations.
+    """
+    token = api_token()
+    if not token:
+        raise json_response("404 Not Found", {"error": "API je vypnuté."})
+    auth = environ.get("HTTP_AUTHORIZATION", "")
+    given = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+    if not given or not hmac.compare_digest(given.encode(), token.encode()):
+        log.warning("api: bad token from %s for %s %s", client_ip(environ), method, path)
+        raise json_response("401 Unauthorized", {"error": "Chýba platný token (Authorization: Bearer)."},
+                            [("WWW-Authenticate", 'Bearer realm="client-notify"')])
+    parts = [x for x in path[len(API_PREFIX):].split("/") if x]
+    m = MODULES.get(parts[0]) if parts else None
+    if m is None:
+        raise json_response("404 Not Found", {"error": "Neznámy modul.", "modules": sorted(MODULES)})
+    body = None
+    if method in ("POST", "PUT", "PATCH"):
+        size = int(environ.get("CONTENT_LENGTH") or 0)
+        if size > 100_000:
+            raise json_response("413 Payload Too Large", {"error": "Telo požiadavky je príliš veľké."})
+        try:
+            body = json.loads(environ["wsgi.input"].read(size).decode("utf-8") or "null")
+        except (ValueError, UnicodeDecodeError) as e:
+            raise json_response("400 Bad Request", {"error": f"Neplatný JSON: {e}"})
+    try:
+        with config_lock():
+            raw = read_raw()
+            settings = raw.setdefault("modules", {}).setdefault(m.key, m.default_settings())
+            status, obj, changed = m.api(method, parts[1:], body, settings)
+            if changed:
+                write_raw(raw)
+    except core.ApiError as e:
+        raise json_response(e.status, {"error": str(e)})
+    if changed:
+        what = f"{method} {path}" + (f" {json.dumps(body, ensure_ascii=False)}" if body is not None else "")
+        log.info("api change from %s: %s", client_ip(environ), what)
+        run_later(record_api_change, raw, what[:300])
+        sync_invites_later(raw, raw["recipients"])
+    raise json_response(status, obj)
 
 
 GET_ROUTES = {"/": view_own, "/admin/users": view_users, "/admin/user": view_user,
@@ -1208,6 +1307,8 @@ def app(environ, start_response):
             raise Response("200 OK", "ok")
         if not trusted(environ):
             raise Response("403 Forbidden", "Prístup je povolený iba cez reverse proxy.")
+        if path.startswith(API_PREFIX):  # no login: the API token replaces Authelia
+            api_request(environ, path, method)
         if path.startswith(CAL_PREFIX):  # no login: calendar applications cannot use Authelia
             token = path[len(CAL_PREFIX):]
             if method != "GET" or not token.endswith(".ics"):
@@ -1236,7 +1337,7 @@ def app(environ, start_response):
         log.exception("request failed: %s %s", method, log_path(path))
         resp = Response("500 Internal Server Error", f"Chyba servera: {e}")
     body = resp.body
-    if not body.lstrip().startswith("<!doctype") and resp.status[:1] in "45":
+    if resp.ctype is None and not body.lstrip().startswith("<!doctype") and resp.status[:1] in "45":
         body = page(ident, "Chyba", f'<p class="err">{esc(body)}</p><p><a href="/">Späť</a></p>')
     ctype = resp.ctype or ("text/html; charset=utf-8" if body.lstrip().startswith("<!doctype")
                            else "text/plain; charset=utf-8")

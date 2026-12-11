@@ -2171,3 +2171,190 @@ class TestMailButtonTests(WebTestCase):
         push.assert_not_called()
         self.assertEqual(self.sent[0][0], "eva@example.com")
         self.assertTrue(loc.startswith("/?tab=kontakt&msg="), loc)
+
+
+# ----------------------------------------------------------------------- API
+
+TOKEN = "t" * 40
+
+
+class ApiTests(WebTestCase):
+    """The /api/ routes: the token in data/api_token replaces the Authelia login."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(self.web, "run_later", side_effect=lambda fn, *a: fn(*a))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def set_token(self, value=TOKEN):
+        with open(os.path.join(self.tmp.name, "api_token"), "w", encoding="utf-8") as f:
+            f.write(value + "\n")
+
+    def api(self, method, path, body=None, token=TOKEN, remote_addr="172.18.0.2", raw_body=None, auth=None):
+        env = {"REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": "", "REMOTE_ADDR": remote_addr}
+        if auth is not None:
+            env["HTTP_AUTHORIZATION"] = auth
+        elif token:
+            env["HTTP_AUTHORIZATION"] = f"Bearer {token}"
+        data = raw_body if raw_body is not None else (json.dumps(body).encode() if body is not None else b"")
+        env["CONTENT_LENGTH"] = str(len(data))
+        env["wsgi.input"] = io.BytesIO(data)
+        out = {}
+        resp = b"".join(self.web.app(env, lambda status, headers: out.update(status=status, headers=dict(headers))))
+        return out["status"], out["headers"], resp.decode("utf-8")
+
+    def move(self, **extra):
+        return {"obec": "chorvatsky_grob", "from": "2026-12-24", "to": "2026-12-23", "types": ["zko"],
+                "area": "chgrob", **extra}
+
+    def test_api_is_off_without_a_token_file(self):
+        status, headers, body = self.api("GET", "/api/odpad/overrides")
+        self.assertEqual(status, "404 Not Found")
+        self.assertTrue(headers["Content-Type"].startswith("application/json"))
+        self.assertEqual(json.loads(body), {"error": "API je vypnuté."})
+
+    def test_missing_and_wrong_token_get_401(self):
+        self.set_token()
+        for kw in ({"token": None}, {"token": "x" * 40}, {"auth": "Basic abc"}, {"auth": "Bearer "}):
+            status, headers, body = self.api("GET", "/api/odpad/overrides", **kw)
+            self.assertEqual(status, "401 Unauthorized", kw)
+            self.assertIn("Bearer", headers["WWW-Authenticate"])
+            self.assertIn("error", json.loads(body))
+
+    def test_untrusted_address_gets_403_before_the_token_check(self):
+        self.web = reload_web(NOTIFIER_CONFIG=self.config_path, NOTIFIER_TRUSTED_NETS="172.18.0.0/16")
+        self.set_token()
+        status, _, _ = self.api("GET", "/api/odpad/overrides", remote_addr="8.8.8.8")
+        self.assertEqual(status, "403 Forbidden")
+
+    def test_get_with_the_token_needs_no_authelia_login(self):
+        self.set_token()
+        status, _, body = self.api("GET", "/api/odpad/overrides")
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(json.loads(body)["overrides"]["chorvatsky_grob"], [])
+
+    def test_bearer_word_is_case_insensitive(self):
+        self.set_token()
+        status, _, _ = self.api("GET", "/api/odpad/overrides", auth=f"bearer {TOKEN}")
+        self.assertEqual(status, "200 OK")
+
+    def test_post_saves_the_config_and_writes_the_admin_log(self):
+        self.set_token()
+        status, _, body = self.api("POST", "/api/odpad/overrides", self.move())
+        self.assertEqual(status, "201 Created", body)
+        oid = json.loads(body)["override"]["id"]
+        stored = self.read_raw_config()["modules"]["odpad"]["features"]["chorvatsky_grob"]["overrides"]
+        self.assertEqual([o["id"] for o in stored], [oid])
+        state = core.load_json(os.path.join(self.tmp.name, "state.json"))
+        self.assertEqual(state["history"][-1]["channel"], "api")
+        self.assertIn("POST /api/odpad/overrides", state["history"][-1]["what"])
+        _, _, logs = self.call("GET", "/admin/logs", user="morky", groups="admins")
+        self.assertIn(">API<", logs)
+
+    def test_delete_removes_the_override(self):
+        self.set_token()
+        _, _, body = self.api("POST", "/api/odpad/overrides", self.move())
+        oid = json.loads(body)["override"]["id"]
+        status, _, body = self.api("DELETE", f"/api/odpad/overrides/{oid}")
+        self.assertEqual(status, "200 OK", body)
+        stored = self.read_raw_config()["modules"]["odpad"]["features"]["chorvatsky_grob"]["overrides"]
+        self.assertEqual(stored, [])
+
+    def test_errors_are_json_without_the_html_page(self):
+        self.set_token()
+        for args, status in ((("POST", "/api/odpad/overrides", self.move(types=[])), "400 Bad Request"),
+                             (("GET", "/api/nope"), "404 Not Found"),
+                             (("GET", "/api/"), "404 Not Found"),
+                             (("PUT", "/api/odpad/overrides", {}), "405 Method Not Allowed")):
+            got, headers, body = self.api(*args)
+            self.assertEqual(got, status, args)
+            self.assertTrue(headers["Content-Type"].startswith("application/json"))
+            self.assertIn("error", json.loads(body))
+            self.assertNotIn("<!doctype", body)
+
+    def test_invalid_json_and_large_body(self):
+        self.set_token()
+        status, _, body = self.api("POST", "/api/odpad/overrides", raw_body=b"{bad")
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("Neplatný JSON", json.loads(body)["error"])
+        status, _, _ = self.api("POST", "/api/odpad/overrides", raw_body=b" " * 100_001)
+        self.assertEqual(status, "413 Payload Too Large")
+
+    def test_failed_request_changes_nothing(self):
+        self.set_token()
+        self.api("POST", "/api/odpad/overrides", self.move(to="x"))
+        self.assertFalse(os.path.exists(self.config_path))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "state.json")))
+
+    def test_client_ip(self):
+        self.assertEqual(self.web.client_ip({"HTTP_X_REAL_IP": "1.2.3.4", "REMOTE_ADDR": "5"}), "1.2.3.4")
+        self.assertEqual(self.web.client_ip({"HTTP_X_FORWARDED_FOR": "1.1.1.1, 2.2.2.2", "REMOTE_ADDR": "5"}), "1.1.1.1")
+        self.assertEqual(self.web.client_ip({"REMOTE_ADDR": "5.5.5.5"}), "5.5.5.5")
+
+    def test_api_token_reads_the_file(self):
+        self.assertEqual(self.web.api_token(), "")
+        self.set_token("abc")
+        self.assertEqual(self.web.api_token(), "abc")
+
+    def test_module_without_api_gets_404(self):
+        self.set_token()
+        with mock.patch.dict(self.web.MODULES, {"plain": core.Module()}):
+            status, _, body = self.api("GET", "/api/plain/x")
+        self.assertEqual(status, "404 Not Found")
+        self.assertEqual(json.loads(body)["error"], "Modul nemá API.")
+
+
+class ApiSettingsTests(WebTestCase):
+    def form(self, **extra):
+        form = {"admin_email": "admin@example.com", "smtp_port": "587", "smtp_security": "starttls",
+                "m_odpad_chorvatsky_grob_pdf_interval_hours": "5",
+                "m_odpad_chorvatsky_grob_sheets_interval_days": "5",
+                "m_odpad_zohor_pdf_interval_hours": "5", "m_odpad_zohor_sheets_interval_days": "5"}
+        form.update(extra)
+        return form
+
+    def token_path(self):
+        return os.path.join(self.tmp.name, "api_token")
+
+    def test_settings_page_has_the_api_tab_and_the_override_rows(self):
+        _, _, body = self.call("GET", "/admin/settings", user="morky", groups="admins")
+        self.assertIn("nie je uložený, API je vypnuté", body)
+        self.assertIn("Náhradné termíny", body)
+        self.assertIn("m_odpad_chorvatsky_grob_ov_count", body)
+
+    def test_saves_and_clears_the_token(self):
+        status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins",
+                                    form=self.form(api_token=TOKEN))
+        self.assertEqual(status, "303 See Other", body)
+        with open(self.token_path(), encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), TOKEN)
+        _, _, body = self.call("GET", "/admin/settings", user="morky", groups="admins")
+        self.assertIn("Token API (uložený", body)
+        self.call("POST", "/admin/settings", user="morky", groups="admins", form=self.form(api_token_clear="on"))
+        self.assertFalse(os.path.exists(self.token_path()))
+
+    def test_rejects_a_short_or_spaced_token(self):
+        for bad in ("short", "a b" * 20, "ä" * 40):
+            status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins",
+                                        form=self.form(api_token=bad))
+            self.assertEqual(status, "400 Bad Request", bad)
+            self.assertIn("Token API musí mať", body)
+        self.assertFalse(os.path.exists(self.token_path()))
+
+    def test_saves_override_rows_from_the_settings_form(self):
+        p = "m_odpad_chorvatsky_grob_"
+        status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins", form=self.form(**{
+            f"{p}ov_count": "1", f"{p}ov0_from": "2026-12-25", f"{p}ov0_to": "2026-12-27",
+            f"{p}ov0_area": "cvoda", f"{p}ov0_t_zko": "on", f"{p}ov0_t_plast": "on"}))
+        self.assertEqual(status, "303 See Other", body)
+        stored = self.read_raw_config()["modules"]["odpad"]["features"]["chorvatsky_grob"]["overrides"]
+        self.assertEqual([(o["from"], o["to"], o["area"], o["types"]) for o in stored],
+                         [("2026-12-25", "2026-12-27", "cvoda", ["zko", "plast"])])
+
+    def test_bad_override_row_shows_the_error(self):
+        p = "m_odpad_chorvatsky_grob_"
+        status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins", form=self.form(**{
+            f"{p}ov_count": "1", f"{p}ov0_from": "2026-12-25", f"{p}ov0_to": "2026-12-25", f"{p}ov0_t_zko": "on"}))
+        self.assertEqual(status, "400 Bad Request")
+        self.assertIn("rovnaký ako pôvodný", body)

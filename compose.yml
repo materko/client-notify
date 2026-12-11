@@ -56,6 +56,18 @@ services:
       - traefik.http.middlewares.notifier-sablier-cal.plugin.sablier.group=client-notify
       - traefik.http.middlewares.notifier-sablier-cal.plugin.sablier.sessionDuration=15m
       - traefik.http.middlewares.notifier-sablier-cal.plugin.sablier.blocking.timeout=60s
+      # API: bez Authelia, chrani ho token (Authorization: Bearer) v data/api_token. Bez suboru je API vypnute.
+      # ipAllowList pusti iba lokalnu siet a VPN (upravte sourcerange), rateLimit obmedzi pocet poziadaviek.
+      - traefik.http.routers.notifier-api.entrypoints=websecure
+      - traefik.http.routers.notifier-api.rule=Host(`client-notify.example.com`) && PathPrefix(`/api/`)
+      - traefik.http.routers.notifier-api.priority=1100
+      - traefik.http.routers.notifier-api.service=service-notifier
+      - traefik.http.routers.notifier-api.tls.certresolver=acmeresolver
+      - traefik.http.routers.notifier-api.middlewares=notifier-api-ip,notifier-api-rate,notifier-sablier-cal
+      - traefik.http.middlewares.notifier-api-ip.ipallowlist.sourcerange=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10
+      - traefik.http.middlewares.notifier-api-rate.ratelimit.average=30
+      - traefik.http.middlewares.notifier-api-rate.ratelimit.period=1m
+      - traefik.http.middlewares.notifier-api-rate.ratelimit.burst=10
 
   notifier-cron:
     image: client-notify:local
