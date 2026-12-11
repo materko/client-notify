@@ -188,8 +188,6 @@ access_control:
 - Každá požiadavka posiela hlavičku `Authorization: Bearer <token>`. Chýbajúci alebo nesprávny token dostane 401.
 - Aplikácia porovná token v konštantnom čase a nezapíše ho do logu.
 - Router `notifier-api` v `compose.yml` púšťa cestu `/api/` bez Authelia.
-- Middleware `notifier-api-ip` (ipAllowList) pustí iba lokálnu sieť a VPN. Upravte `sourcerange` podľa svojej siete.
-- Keď je pred Traefikom ďalší proxy alebo NAT, Traefik vidí jeho adresu. Nastavte potom `ipstrategy` alebo užší `sourcerange`.
 - Middleware `notifier-api-rate` (rateLimit) obmedzí počet požiadaviek.
 - Každá zmena uloží `config.json`, zapíše záznam do Logy a spustí synchronizáciu pozvánok.
 - Rozhranie modulu odpad je v [`notifier/modules/odpad/README.md`](notifier/modules/odpad/README.md#náhradné-termíny).

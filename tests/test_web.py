@@ -2263,7 +2263,7 @@ class ApiTests(WebTestCase):
 
     def test_errors_are_json_without_the_html_page(self):
         self.set_token()
-        for args, status in ((("POST", "/api/odpad/overrides", self.move(types=[])), "400 Bad Request"),
+        for args, status in ((("POST", "/api/odpad/overrides", self.move(types=["seko"])), "400 Bad Request"),
                              (("GET", "/api/nope"), "404 Not Found"),
                              (("GET", "/api/"), "404 Not Found"),
                              (("PUT", "/api/odpad/overrides", {}), "405 Method Not Allowed")):

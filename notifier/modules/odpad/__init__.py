@@ -409,7 +409,10 @@ OVERRIDE_NOTE_MAX = 200
 
 
 def override_types(cal):
-    """Return the waste types an override can move: the collection types of the calendar."""
+    """Return the waste types an override can move: the collection types of the calendar.
+
+    - An override without types moves all these types on its original date.
+    """
     return [t for t in cal["types"] if t in COLLECTION_TYPES]
 
 
@@ -435,10 +438,10 @@ def override_errors(cal, o, who):
         errors.append(f"{who}: zadajte iba náhradný dátum, alebo iba zrušenie vývozu")
     if d_from and d_to and d_from == d_to:
         errors.append(f"{who}: náhradný dátum je rovnaký ako pôvodný")
-    types = o.get("types")
+    types = o.get("types") or []
     allowed = override_types(cal)
-    if not isinstance(types, list) or not types:
-        errors.append(f"{who}: vyberte aspoň jeden druh odpadu")
+    if not isinstance(types, list):
+        errors.append(f"{who}: druhy odpadu musia byť zoznam (prázdny = všetky)")
     elif any(t not in allowed for t in types):
         errors.append(f"{who}: neznámy druh odpadu (povolené: {allowed})")
     if (o.get("area") or "") not in ("", *cal["zko"]["areas"]):
@@ -452,15 +455,18 @@ def override_record(o, oid):
     """Return the stored form of a valid override: to=None means the collection does not take place."""
     return {"id": oid, "from": parse_date(o["from"]).isoformat(),
             "to": None if o.get("cancel") or o.get("to") in (None, "") else parse_date(o["to"]).isoformat(),
-            "types": list(o["types"]), "area": o.get("area") or "", "note": (o.get("note") or "").strip()}
+            "types": list(o.get("types") or []), "area": o.get("area") or "", "note": (o.get("note") or "").strip()}
 
 
 def override_conflicts(records):
-    """Return the errors of overrides with the same original date, a common type and a common area."""
+    """Return the errors of overrides with the same original date, a common type and a common area.
+
+    - An override without types has all types.
+    """
     errors = []
     for i, a in enumerate(records):
         for b in records[i + 1:]:
-            if (a["from"] == b["from"] and set(a["types"]) & set(b["types"])
+            if (a["from"] == b["from"] and (not a["types"] or not b["types"] or set(a["types"]) & set(b["types"]))
                     and (not a["area"] or not b["area"] or a["area"] == b["area"])):
                 errors.append(f"Náhradné termíny: dátum {a['from']} je zadaný dvakrát pre rovnaký druh odpadu")
     return errors
@@ -473,10 +479,11 @@ def new_override_id():
 def override_applies(o, sub, wtype):
     """Return True when the override moves this type for this subscription.
 
+    - An override without types moves every collection type on its original date.
     - An override without an area applies to the whole municipality.
     - An override with an area applies to subscriptions with this area and to subscriptions without an area.
     """
-    if wtype not in o["types"]:
+    if wtype not in (o.get("types") or COLLECTION_TYPES):
         return False
     area = (sub.get("zko") or {}).get("area")
     return not o["area"] or not area or o["area"] == area
@@ -1373,11 +1380,12 @@ def overrides_html(cal, settings, form, prefix):
 <label>Náhradný dátum<br><input type="date" name="{p}to" value="{val("to", o.get("to") or "")}"></label>
 {checkbox(p + "cancel", "Vývoz sa ruší (bez náhradného dátumu)", checked("cancel", bool(o) and o.get("to") is None))}
 <label>Časť obce<br><select name="{p}area">{options(areas, form.get(p + "area", o.get("area", "")))}</select></label>
-<div>Druh odpadu<br>{types}</div>
+<div>Druh odpadu (bez výberu = všetky vývozy v pôvodný deň)<br>{types}</div>
 <label>Poznámka (napríklad odkaz na oznam obce)<br><input type="text" name="{p}note" maxlength="{OVERRIDE_NOTE_MAX}" value="{val("note", o.get("note", ""))}"></label>
 {delete}</fieldset>""")
     return (f'<fieldset><legend>Náhradné termíny</legend>{hidden(prefix + "ov_count", len(rows))}'
-            '<p class="muted">Náhradný termín presunie vývoz z pôvodného dátumu na nový dátum. '
+            '<p class="muted">Náhradný termín presunie všetky vývozy z pôvodného dňa na nový deň. '
+            'Výber druhu odpadu alebo časti obce presun obmedzí. '
             'Platí pre pripomienky, mobil, kalendár aj pozvánky. Prázdny riadok sa neuloží.</p>'
             + "".join(out) + "</fieldset>")
 

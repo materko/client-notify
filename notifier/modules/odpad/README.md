@@ -98,7 +98,10 @@
 
 - Obec niekedy oznámi náhradné termíny iba v novinke, napríklad cez sviatky. Tabuľka ani PDF ich nemajú.
 - Admin zadá náhradný termín v Nastavenia → Moduly → obec → Náhradné termíny, alebo cez API.
-- Náhradný termín má pôvodný dátum, náhradný dátum, druhy odpadu, časť obce a poznámku.
+- Náhradný termín presunie všetky vývozy z pôvodného dňa na náhradný deň.
+- Výber druhov odpadu alebo časti obce presun obmedzí. Bez výberu platí pre všetky druhy vývozu a celú obec.
+- Zberný dvor (`seko`) a jednorazové akcie (`akcie`) náhradný termín nepresunie.
+- Náhradný termín má ešte voliteľnú poznámku.
 - Bez náhradného dátumu a so zrušením („Vývoz sa ruší“) modul pôvodný termín iba odstráni.
 - Náhradný termín platí pre pripomienky e-mailom, mobil, ICS kalendár, pozvánky a prehľad vo Web UI.
 - Pripomienka pri presunutom termíne má text „náhradný termín za <pôvodný dátum>“.
@@ -114,7 +117,7 @@
 "overrides": [
   {"id": "3f9a0c1b", "from": "2026-12-24", "to": "2026-12-23", "types": ["zko"], "area": "chgrob",
    "note": "oznam obce 2026-12"},
-  {"id": "7d21e4aa", "from": "2026-12-25", "to": null, "types": ["plast"], "area": "", "note": ""}
+  {"id": "7d21e4aa", "from": "2026-12-25", "to": "2026-12-27", "types": [], "area": "", "note": ""}
 ]
 ```
 
@@ -126,12 +129,12 @@
 | `POST /api/odpad/overrides` | Pridá jeden termín. Odpoveď `201` obsahuje termín s `id`. |
 | `DELETE /api/odpad/overrides/<id>` | Zmaže termín. |
 
-- Telo `POST`: `obec`, `from`, `to` alebo `"cancel": true`, `types`, voliteľne `area` a `note`.
+- Telo `POST`: `obec`, `from`, `to` alebo `"cancel": true`, voliteľne `types` (prázdne = všetky), `area` a `note`.
 - Chybný termín dostane `400`, termín v konflikte so starým dostane `409`. Odpoveď má text chyby v `error`.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"obec": "chorvatsky_grob", "from": "2026-12-24", "to": "2026-12-23", "types": ["zko"], "area": "chgrob"}' \
+  -d '{"obec": "chorvatsky_grob", "from": "2026-12-24", "to": "2026-12-23"}' \
   https://client-notify.example.com/api/odpad/overrides
 ```
 

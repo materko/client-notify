@@ -2535,6 +2535,14 @@ class OverrideScheduleTests(unittest.TestCase):
         items = self.sched(ov("2026-12-24", "2026-12-23", types=("plast",))).items(self.sub, "zko", 2026)
         self.assertIn(dt.date(2026, 12, 24), [d for d, _ in items])
 
+    def test_without_types_every_collection_on_the_day_moves(self):
+        o = ov("2026-12-10", "2026-12-12", types=())
+        sched = odpad.Schedule(self.cal, {}, overrides=[o])
+        sched.base_items = lambda sub, wtype, year: [(dt.date(2026, 12, 10), "")] if year == 2026 else []
+        for wtype in ("zko", "bio", "plast", "papier"):
+            self.assertEqual([d for d, _ in sched.items(self.sub, wtype, 2026)], [dt.date(2026, 12, 12)], wtype)
+        self.assertEqual([d for d, _ in sched.items(self.sub, "akcie", 2026)], [dt.date(2026, 12, 10)])
+
     def test_cancel_removes_the_date(self):
         items = self.sched(ov("2026-12-24", None)).items(self.sub, "zko", 2026)
         dates = [d for d, _ in items]
@@ -2614,9 +2622,10 @@ class OverrideValidationTests(unittest.TestCase):
     def test_same_dates(self):
         self.assertIn("rovnaký", self.errs(to="2026-12-24")[0])
 
-    def test_no_types(self):
-        self.assertIn("aspoň jeden", self.errs(types=[])[0])
-        self.assertIn("aspoň jeden", self.errs(types="zko")[0])
+    def test_no_types_means_all_types(self):
+        self.assertEqual(self.errs(types=[]), [])
+        self.assertEqual(self.errs(types=None), [])
+        self.assertIn("zoznam", self.errs(types="zko")[0])
 
     def test_unknown_type(self):
         self.assertIn("neznámy druh", self.errs(types=["seko"])[0])
@@ -2650,6 +2659,7 @@ class OverrideValidationTests(unittest.TestCase):
         self.assertEqual(odpad.override_conflicts([a, ov("2026-12-24", "2026-12-22", types=("plast",))]), [])
         self.assertEqual(len(odpad.override_conflicts([a, ov("2026-12-24", "2026-12-22")])), 1)
         self.assertEqual(len(odpad.override_conflicts([a, ov("2026-12-24", "2026-12-22", area="chgrob")])), 1)
+        self.assertEqual(len(odpad.override_conflicts([a, ov("2026-12-24", "2026-12-22", types=())])), 1)
 
     def test_new_ids_differ(self):
         self.assertNotEqual(odpad.new_override_id(), odpad.new_override_id())
@@ -2660,6 +2670,11 @@ class OverrideValidationTests(unittest.TestCase):
         self.assertTrue(odpad.override_applies(o, {}, "zko"))
         self.assertFalse(odpad.override_applies(o, {"zko": {"area": "cvoda"}}, "zko"))
         self.assertFalse(odpad.override_applies(o, {"zko": {"area": "chgrob"}}, "plast"))
+        every = ov("2026-12-24", "2026-12-23", types=())
+        self.assertTrue(odpad.override_applies(every, {}, "plast"))
+        self.assertTrue(odpad.override_applies(every, {}, "zko"))
+        self.assertFalse(odpad.override_applies(every, {}, "seko"))
+        self.assertFalse(odpad.override_applies(every, {}, "akcie"))
 
 
 class OverrideFormTests(unittest.TestCase):
@@ -2714,7 +2729,7 @@ class OverrideFormTests(unittest.TestCase):
     def test_parse_gives_a_new_id_and_errors(self):
         form = {f"{self.P}ov_count": "2",
                 **self.row(0, **{"from": "2026-12-24", "cancel": "on", "t_zko": "on"}),
-                **self.row(1, **{"from": "2026-12-25", "to": "2026-12-27"})}
+                **self.row(1, **{"from": "2026-12-25", "to": "2026-12-25"})}
         errors = []
         out = odpad.overrides_parse(self.cal, form, self.P, "Grob", errors)
         self.assertEqual(len(out), 1)
@@ -2790,6 +2805,10 @@ class OverrideApiTests(unittest.TestCase):
         self.assertTrue(changed)
         self.assertEqual(obj["override"]["to"], "2026-12-23")
         self.assertEqual(self.settings["features"][GROB]["overrides"], [obj["override"]])
+
+    def test_post_without_types_moves_everything(self):
+        _, obj, _ = self.post(obec=GROB, **{"from": "2026-12-24", "to": "2026-12-23"})
+        self.assertEqual(obj["override"]["types"], [])
 
     def test_post_cancel(self):
         _, obj, _ = self.post(obec=GROB, **{"from": "2026-12-24"}, cancel=True, types=["zko"])
