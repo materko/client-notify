@@ -1342,9 +1342,6 @@ def feature_form_parse(cal, form, old_sub, prefix):
     return sub
 
 
-OVERRIDE_NEW_ROWS = 2  # empty rows for new overrides in the admin form
-
-
 def obec_calendar(key, settings):
     """Return the calendar JSON of a municipality from raw or resolved feature settings."""
     path = settings.get("calendar_file")
@@ -1353,41 +1350,91 @@ def obec_calendar(key, settings):
     return load_calendar({"calendar_file": path})
 
 
-def overrides_html(cal, settings, form, prefix):
-    """Return the admin rows of the overrides of one municipality: the stored ones and empty rows."""
+def short_day(d):
+    """Return a date as "št 24. 12. 2026"."""
+    return f"{core.WEEKDAYS[d.weekday()][:2]} {d.day}. {d.month}. {d.year}"
+
+
+def override_summary(cal, o):
+    """Return the cells of one override row: original date, replacement, types, area, note."""
+    d_from, d_to = parse_date(o.get("from")), parse_date(o.get("to"))
+    names = cal.get("short_names", {})
+    return [short_day(d_from) if d_from else "–",
+            ("→ " + short_day(d_to)) if d_to else
+            ("zrušené" if o.get("cancel") or ("cancel" not in o and d_from) else "–"),
+            ", ".join(names.get(t, t) for t in o.get("types") or []) or "všetky",
+            cal["zko"]["areas"].get(o.get("area") or "", {}).get("name", "Celá obec"),
+            o.get("note") or ""]
+
+
+OVERRIDE_HEAD = ("Pôvodný", "Náhradný", "Druh", "Časť obce", "Poznámka")
+
+
+def override_row(cal, prefix, i, o, form, submitted, today):
+    """Return one override as a table row that opens on a click and shows its inputs.
+
+    - o is the stored override, or {} for a new row.
+    - After a failed save the row shows the values of the form and stays open when they differ.
+    """
+    p = f"{prefix}ov{i}_"
+
+    def val(name, current):
+        return form.get(p + name, current) if submitted else current
+
+    def checked(name, current):
+        return (p + name in form) if submitted else current
+
+    now = {"from": val("from", o.get("from") or ""), "to": val("to", o.get("to") or ""),
+           "cancel": checked("cancel", bool(o) and o.get("to") is None), "area": val("area", o.get("area", "")),
+           "types": [t for t in override_types(cal) if checked(f"t_{t}", t in (o.get("types") or []))],
+           "note": val("note", o.get("note", ""))}
+    changed = submitted and (not o or checked("del", False) or now["from"] != (o.get("from") or "")
+                             or now["to"] != (o.get("to") or "") or now["note"] != o.get("note", "")
+                             or now["area"] != o.get("area", "") or now["types"] != (o.get("types") or [])
+                             or now["cancel"] != (o.get("to") is None))
+    new = not o or i == "__I__"
+    if new and not any([now["from"], now["to"], now["cancel"], now["types"], now["note"].strip()]) and i != "__I__":
+        return ""  # an empty new row of a failed save
+    last = parse_date(o.get("to")) or parse_date(o.get("from"))
+    past = " past" if o and last and last < today else ""
+    cells = ("<span>Nový náhradný termín</span><span></span><span></span><span></span><span></span>" if new and not now["from"]
+             else "".join(f'<span data-label="{h}">{esc(c)}</span>' for h, c in zip(OVERRIDE_HEAD, override_summary(cal, now))))
+    areas = [("", "Celá obec")] + [(k, a["name"]) for k, a in cal["zko"]["areas"].items()]
+    types = "".join(checkbox(f"{p}t_{t}", cal.get("short_names", {}).get(t, t), t in now["types"])
+                    for t in override_types(cal))
+    delete = (f'<div class="wide ovr-x">{checkbox(p + "del", "Zmazať tento termín", checked("del", False))}</div>'
+              if not new else "")
+    return f"""<details class="ovr{past}"{" open" if changed or i == "__I__" else ""}><summary>{cells}</summary><div class="ovr-e">{hidden(p + "id", o.get("id", ""))}
+<label>Pôvodný dátum<br><input type="date" name="{p}from" value="{esc(now["from"])}"></label>
+<label>Náhradný dátum<br><input type="date" name="{p}to" value="{esc(now["to"])}"></label>
+<label>Časť obce<br><select name="{p}area">{options(areas, now["area"])}</select></label>
+<div class="wide">{checkbox(p + "cancel", "Vývoz sa ruší (bez náhradného dátumu)", now["cancel"])}</div>
+<div class="wide"><span class="muted">Druh odpadu (bez výberu = všetky vývozy v pôvodný deň)</span><div class="ovr-t">{types}</div></div>
+<label class="wide">Poznámka (napríklad odkaz na oznam obce)<br><input type="text" name="{p}note" maxlength="{OVERRIDE_NOTE_MAX}" value="{esc(now["note"])}"></label>
+{delete}</div></details>"""
+
+
+def overrides_html(cal, settings, form, prefix, today=None):
+    """Return the overrides of one municipality as a short table with a button for a new row.
+
+    - A click on a row opens its inputs. The button adds a new open row from a template (web ADD_ROW_JS).
+    - The hidden input ov_count holds the number of rows, so the parse reads the new rows too.
+    """
+    today = today or dt.date.today()
     stored = sorted(settings.get("overrides") or [], key=lambda o: (o.get("from", ""), o.get("id", "")))
     submitted = prefix + "ov_count" in form
-    rows = stored + [None] * OVERRIDE_NEW_ROWS
-    areas = [("", "Celá obec")] + [(k, a["name"]) for k, a in cal["zko"]["areas"].items()]
-    out = []
-    for i, o in enumerate(rows):
-        p = f"{prefix}ov{i}_"
-        o = o or {}
-
-        def val(name, current):
-            return esc(form.get(p + name, current))
-
-        def checked(name, current):
-            return (p + name in form) if submitted else current
-
-        types = "".join(checkbox(f"{p}t_{t}", cal.get("short_names", {}).get(t, t),
-                                 checked(f"t_{t}", t in (o.get("types") or [])))
-                        for t in override_types(cal))
-        legend = f"Termín {fmt_date(parse_date(o['from']))}" if parse_date(o.get("from")) else "Nový náhradný termín"
-        delete = checkbox(p + "del", "Zmazať tento termín", checked("del", False)) if o else ""
-        out.append(f"""<fieldset><legend>{esc(legend)}</legend>{hidden(p + "id", o.get("id", ""))}
-<label>Pôvodný dátum<br><input type="date" name="{p}from" value="{val("from", o.get("from") or "")}"></label>
-<label>Náhradný dátum<br><input type="date" name="{p}to" value="{val("to", o.get("to") or "")}"></label>
-{checkbox(p + "cancel", "Vývoz sa ruší (bez náhradného dátumu)", checked("cancel", bool(o) and o.get("to") is None))}
-<label>Časť obce<br><select name="{p}area">{options(areas, form.get(p + "area", o.get("area", "")))}</select></label>
-<div>Druh odpadu (bez výberu = všetky vývozy v pôvodný deň)<br>{types}</div>
-<label>Poznámka (napríklad odkaz na oznam obce)<br><input type="text" name="{p}note" maxlength="{OVERRIDE_NOTE_MAX}" value="{val("note", o.get("note", ""))}"></label>
-{delete}</fieldset>""")
-    return (f'<fieldset><legend>Náhradné termíny</legend>{hidden(prefix + "ov_count", len(rows))}'
-            '<p class="muted">Náhradný termín presunie všetky vývozy z pôvodného dňa na nový deň. '
-            'Výber druhu odpadu alebo časti obce presun obmedzí. '
-            'Platí pre pripomienky, mobil, kalendár aj pozvánky. Prázdny riadok sa neuloží.</p>'
-            + "".join(out) + "</fieldset>")
+    count = max(len(stored), int(form.get(prefix + "ov_count") or 0) if submitted else 0)
+    rows = [override_row(cal, prefix, i, stored[i] if i < len(stored) else {}, form, submitted, today)
+            for i in range(count)]
+    head = "".join(f"<span>{h}</span>" for h in OVERRIDE_HEAD)
+    empty = "" if any(rows) else '<p class="ovr-empty muted">Zatiaľ žiadny náhradný termín.</p>'
+    template = override_row(cal, prefix, "__I__", {}, {}, False, today)
+    return f"""<fieldset><legend>Náhradné termíny</legend>{hidden(prefix + "ov_count", count)}
+<p class="muted">Náhradný termín presunie všetky vývozy z pôvodného dňa na nový deň. Kliknite na riadok a upravte ho. Zmeny uloží tlačidlo Uložiť.</p>
+<div class="ovr-list" id="ovl-{prefix}"><div class="ovr-h">{head}</div>{empty}{"".join(rows)}</div>
+<template id="ovt-{prefix}">{template}</template>
+<p><button type="button" class="secondary" data-add-row="ovt-{prefix}" data-list="ovl-{prefix}" data-counter="{prefix}ov_count">+ Pridať náhradný termín</button></p>
+</fieldset>"""
 
 
 def overrides_parse(cal, form, prefix, title, errors):

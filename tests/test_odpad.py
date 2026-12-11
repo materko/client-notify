@@ -2692,18 +2692,64 @@ class OverrideFormTests(unittest.TestCase):
         self.assertIs(odpad.obec_calendar(GROB, {"calendar_file": MIN_CAL_FILE}), odpad.load_calendar({"calendar_file": MIN_CAL_FILE}))
         self.assertIs(odpad.obec_calendar(GROB, {"calendar_file": "relative.json"}), cal)
 
-    def test_html_has_stored_and_empty_rows(self):
+    def test_html_is_a_table_with_closed_rows_and_an_add_button(self):
         settings = {"overrides": [ov("2026-12-24", "2026-12-23", note="oznam")]}
-        html = odpad.overrides_html(self.cal, settings, {}, self.P)
+        html = odpad.overrides_html(self.cal, settings, {}, self.P, today=dt.date(2026, 12, 11))
         self.assertIn("Náhradné termíny", html)
-        self.assertIn(f'name="{self.P}ov_count" value="3"', html)
-        self.assertIn("Termín štvrtok 24.12.2026", html)
-        self.assertEqual(html.count("Nový náhradný termín"), 2)
+        self.assertIn(f'name="{self.P}ov_count" value="1"', html)
+        self.assertIn('<details class="ovr"><summary>', html)
+        self.assertIn('<span data-label="Pôvodný">št 24. 12. 2026</span>', html)
+        self.assertIn('<span data-label="Náhradný">→ st 23. 12. 2026</span>', html)
+        self.assertIn('<span data-label="Druh">ZKO</span>', html)
+        self.assertIn('<span data-label="Časť obce">Celá obec</span>', html)
         self.assertIn('value="2026-12-23"', html)
         self.assertIn(f'name="{self.P}ov0_t_zko" checked', html)
         self.assertIn(f'name="{self.P}ov0_del"', html)
-        self.assertNotIn(f'name="{self.P}ov1_del"', html)
         self.assertIn('value="x1"', html)
+        self.assertIn(f'data-add-row="ovt-{self.P}" data-list="ovl-{self.P}" data-counter="{self.P}ov_count"', html)
+        self.assertNotIn("Zatiaľ žiadny", html)
+
+    def test_template_has_an_open_new_row_with_the_index_placeholder(self):
+        html = odpad.overrides_html(self.cal, {}, {}, self.P)
+        template = html.split(f'<template id="ovt-{self.P}">')[1].split("</template>")[0]
+        self.assertIn('<details class="ovr" open>', template)
+        self.assertIn("Nový náhradný termín", template)
+        self.assertIn(f'name="{self.P}ov__I___from"', template)
+        self.assertNotIn(f'{self.P}ov__I___del', template)
+        self.assertIn("Zatiaľ žiadny náhradný termín.", html)
+        self.assertIn(f'name="{self.P}ov_count" value="0"', html)
+
+    def test_past_override_is_grey(self):
+        html = odpad.overrides_html(self.cal, {"overrides": [ov("2026-11-05", "2026-11-06")]}, {},
+                                    self.P, today=dt.date(2026, 12, 11))
+        self.assertIn('<details class="ovr past">', html)
+
+    def test_failed_save_keeps_new_rows_open_and_drops_empty_ones(self):
+        form = {f"{self.P}ov_count": "3", **self.row(0, id="x1", **{"from": "2026-12-24", "to": "2026-12-23", "t_zko": "on"}),
+                **self.row(1, **{"from": "2026-12-31", "to": "2026-12-31"}), **self.row(2, **{"from": ""})}
+        html = odpad.overrides_html(self.cal, {"overrides": [ov("2026-12-24", "2026-12-23")]}, form, self.P)
+        rows = html.split(f'<template id="ovt-{self.P}">')[0]
+        self.assertIn(f'name="{self.P}ov_count" value="3"', html)
+        self.assertEqual(rows.count("<details"), 2)
+        self.assertIn('<details class="ovr"><summary>', rows)  # stored row without a change stays closed
+        self.assertIn('<details class="ovr" open><summary><span data-label="Pôvodný">št 31. 12. 2026', rows)
+        self.assertNotIn(f'name="{self.P}ov2_from"', rows)
+
+    def test_failed_save_opens_a_changed_stored_row(self):
+        form = {f"{self.P}ov_count": "1", **self.row(0, id="x1", **{"from": "2026-12-24", "to": "2026-12-22", "t_zko": "on"})}
+        html = odpad.overrides_html(self.cal, {"overrides": [ov("2026-12-24", "2026-12-23")]}, form, self.P)
+        self.assertIn('<details class="ovr" open>', html.split("<template")[0])
+
+    def test_summary_texts(self):
+        cal = self.cal
+        self.assertEqual(odpad.override_summary(cal, ov("2026-12-24", None, types=("bio", "plast"), area="cvoda")),
+                         ["št 24. 12. 2026", "zrušené", "BIO, Plast", "Cierna Voda", ""])
+        self.assertEqual(odpad.override_summary(cal, {"from": "2026-12-24", "to": "", "cancel": False})[1], "–")
+        self.assertEqual(odpad.override_summary(cal, {"from": "2026-12-24", "to": "", "cancel": True})[1], "zrušené")
+        self.assertEqual(odpad.override_summary(cal, {})[0], "–")
+
+    def test_short_day(self):
+        self.assertEqual(odpad.short_day(dt.date(2026, 12, 27)), "ne 27. 12. 2026")
 
     def test_html_shows_a_cancel_as_checked(self):
         html = odpad.overrides_html(self.cal, {"overrides": [ov("2026-12-24", None)]}, {}, self.P)

@@ -98,6 +98,7 @@
 
 - Obec niekedy oznámi náhradné termíny iba v novinke, napríklad cez sviatky. Tabuľka ani PDF ich nemajú.
 - Admin zadá náhradný termín v Nastavenia → Moduly → obec → Náhradné termíny, alebo cez API.
+- Web UI ukáže náhradné termíny ako tabuľku. Klik na riadok otvorí úpravu, tlačidlo „+ Pridať náhradný termín“ pridá riadok, Uložiť zmeny uloží.
 - Náhradný termín presunie všetky vývozy z pôvodného dňa na náhradný deň.
 - Výber druhov odpadu alebo časti obce presun obmedzí. Bez výberu platí pre všetky druhy vývozu a celú obec.
 - Zberný dvor (`seko`) a jednorazové akcie (`akcie`) náhradný termín nepresunie.

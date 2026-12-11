@@ -462,6 +462,17 @@ button.danger:hover{background:var(--danger-soft)}
 .tabs{margin:0 0 1rem}
 details.add{margin:0 0 1.2rem}details.add>summary{list-style:none;cursor:pointer;width:max-content}details.add>summary::-webkit-details-marker{display:none}details[open].add>summary{margin-bottom:1rem}.add-act{margin:0 0 .5rem}
 .ok{color:var(--brand);font-weight:600}.bad{color:#b91c1c;font-weight:600}
+.ovr-list{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:.6rem 0}
+.ovr-h,.ovr>summary{display:grid;grid-template-columns:8.5rem 9.5rem minmax(5rem,1fr) 8.5rem minmax(0,1.6fr);gap:.8rem;padding:.5rem .9rem;align-items:center}
+.ovr-h{font-size:.78rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;font-weight:600;border-bottom:1px solid var(--line)}
+.ovr{border-bottom:1px solid var(--line)}.ovr:last-child{border-bottom:0}
+.ovr>summary{list-style:none;cursor:pointer;min-height:44px}.ovr>summary::-webkit-details-marker{display:none}
+.ovr>summary:hover{background:var(--bg)}.ovr[open]>summary{background:var(--brand-soft);font-weight:600}
+.ovr>summary span:last-child{color:var(--muted);font-size:.88rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ovr.past>summary{color:var(--muted)}
+.ovr-e{display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:0 1rem;padding:.3rem .9rem .8rem;background:var(--bg);border-top:1px solid var(--line)}
+.ovr-e .wide{grid-column:1/-1;max-width:none}.ovr-t{display:flex;flex-wrap:wrap;gap:0 1.2rem}.ovr-x{color:var(--danger)}
+.ovr-empty{margin:0;padding:.8rem .9rem}
 .field-act{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem .8rem;margin:-.3rem 0 1rem}
 .perm{margin:0 0 .8rem}.perm>label{font-weight:700}.perm-f{margin:.2rem 0 0 1.7rem}
 .perm:has(>label input:not(:checked))>.perm-f{display:none}
@@ -491,6 +502,8 @@ label.tab-l:hover{color:var(--text)}
 @media (min-width:641px){td.nw{white-space:nowrap}}
 @media (min-width:641px){table.list td,table.list th{padding:.45rem .8rem;vertical-align:middle}td.act{width:1%;white-space:nowrap}td.act .row-actions{flex-wrap:nowrap;justify-content:flex-end}td.act .row-actions .btn,td.act .row-actions button{min-height:32px;padding:.2rem .7rem}}
 @media (max-width:640px){
+.ovr-h{display:none}.ovr>summary{grid-template-columns:1fr 1fr;gap:.1rem .8rem}
+.ovr>summary span:nth-child(n+3){font-size:.85rem;color:var(--muted)}.ovr>summary span:last-child{grid-column:1/-1}
 .tab-bar{-webkit-mask-image:linear-gradient(90deg,#000 80%,transparent);mask-image:linear-gradient(90deg,#000 80%,transparent)}
 .cards{grid-template-columns:1fr 1fr;gap:.6rem}.card{padding:.7rem .8rem}.card:first-child{grid-column:1/-1}
 .card p{font-size:.92rem}.card .pill{white-space:normal}
@@ -567,6 +580,13 @@ document.addEventListener('invalid',e=>{for(let p=e.target.closest('.tab-p');p;p
 const r=p.closest('.tabs').querySelector(':scope>.tab-r[value="'+p.dataset.tab+'"]');if(r)r.checked=true}},true);mark()})();"""
 
 
+ADD_ROW_JS = """document.addEventListener('click',e=>{const b=e.target.closest('[data-add-row]');if(!b)return;e.preventDefault();
+const t=document.getElementById(b.dataset.addRow),l=document.getElementById(b.dataset.list),c=document.querySelector('input[name="'+b.dataset.counter+'"]');
+if(!t||!l||!c)return;const i=c.value;l.insertAdjacentHTML('beforeend',t.innerHTML.split('__I__').join(i));c.value=+i+1;
+const em=l.querySelector('.ovr-empty');if(em)em.remove();const r=l.lastElementChild;r.open=true;
+const f=r.querySelector('input:not([type=hidden])');if(f)f.focus();c.dispatchEvent(new Event('change',{bubbles:true}));});"""
+
+
 def page(ident, title, body, msg="", errors=()):
     notes = f'<p class="msg" role="status">{esc(msg)}</p>' if msg else ""
     if errors:
@@ -579,6 +599,8 @@ def page(ident, title, body, msg="", errors=()):
     script = f"<script>{GUARD_JS}</script>" if "data-guard" in body else ""
     if "data-confirm" in body:
         script += f"{CONFIRM_HTML}<script>{CONFIRM_JS}</script>"
+    if "data-add-row" in body:
+        script += f"<script>{ADD_ROW_JS}</script>"
     return f"""<!doctype html><html lang="sk"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#166534">

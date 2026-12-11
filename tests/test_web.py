@@ -2322,6 +2322,12 @@ class ApiSettingsTests(WebTestCase):
         self.assertIn("nie je uložený, API je vypnuté", body)
         self.assertIn("Náhradné termíny", body)
         self.assertIn("m_odpad_chorvatsky_grob_ov_count", body)
+        self.assertIn("data-add-row", body)
+        self.assertIn("<script>" + self.web.ADD_ROW_JS + "</script>", body)
+
+    def test_page_without_add_row_has_no_add_row_script(self):
+        _, _, body = self.call("GET", "/admin/logs", user="morky", groups="admins")
+        self.assertNotIn(self.web.ADD_ROW_JS, body)
 
     def test_saves_and_clears_the_token(self):
         status, _, body = self.call("POST", "/admin/settings", user="morky", groups="admins",
