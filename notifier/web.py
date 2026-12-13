@@ -459,6 +459,7 @@ input:not([type=checkbox]):not([type=radio]):not([type=hidden]),select{width:100
 background:var(--input);border:1px solid var(--line);border-radius:10px}
 input:focus-visible,select:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid color-mix(in srgb,var(--brand) 45%,transparent);outline-offset:2px}
 input[readonly]{background:var(--bg);font-family:ui-monospace,Consolas,monospace;font-size:.85rem}
+input:disabled{background:var(--bg);color:var(--muted);cursor:not-allowed;opacity:1}
 .table-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow)}
 table{border-collapse:collapse;width:100%}
 td,th{padding:.7rem .9rem;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
@@ -642,7 +643,7 @@ def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
                        f'<input type="email" name="login_email" required value="{esc(login_of(r))}"></label>')
     else:  # the own record is paired by the Authelia e-mail, so the user cannot change it
         login_field = (f'<label>E-mail prihlásenia (Authelia, nedá sa zmeniť)<br>'
-                       f'<input type="email" readonly value="{esc(ident.email or login_of(r))}"></label>')
+                       f'<input type="email" disabled value="{esc(ident.email or login_of(r))}"></label>')
     notify = r.get("email") or (login_of(r) if admin_view else ident.email or login_of(r))
     email_field = (f'{login_field}<label>E-mail na upozornenia (predvolene e-mail prihlásenia)<br>'
                    f'<input type="email" name="email" required value="{esc(notify)}"></label>')

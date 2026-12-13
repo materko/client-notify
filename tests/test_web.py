@@ -379,7 +379,8 @@ class PageAndFormHtmlMoreTests(WebTestCase):
         raw = self.web.read_raw()
         html = self.web.recipient_form(ident, raw, {"id": "x", "login_email": "eva@example.com",
                                                     "email": "notify@example.com"}, admin_view=False)
-        self.assertIn('<input type="email" readonly value="eva@example.com">', html)
+        self.assertIn('<input type="email" disabled value="eva@example.com">', html)
+        self.assertNotIn('<input type="email" readonly', html)
         self.assertIn("nedá sa zmeniť", html)
         self.assertNotIn('name="login_email"', html)
         self.assertIn('<input type="email" name="email" required value="notify@example.com">', html)
@@ -1402,6 +1403,9 @@ class AdminUsersTests(WebTestCase):
         self.assertEqual(status, "200 OK")
         self.assertIn('<td data-label="Aktívny" class="u-off">nie</td>', body)
         self.assertNotIn('class="u-on"', body)
+
+    def test_css_disabled_input_looks_disabled(self):
+        self.assertIn("input:disabled{background:var(--bg);color:var(--muted);cursor:not-allowed;opacity:1}", self.web.CSS)
 
     def test_css_mobile_users_table_rules_exist_in_the_mobile_block(self):
         css = self.web.CSS
