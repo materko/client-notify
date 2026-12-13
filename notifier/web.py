@@ -73,18 +73,28 @@ def same_email(a, b):
     return bool(a) and bool(b) and a.strip().casefold() == b.strip().casefold()
 
 
+def login_of(r):
+    """Return the Authelia e-mail that pairs the recipient with the login.
+
+    - recipients[].login_email is the Authelia e-mail; the user cannot change it.
+    - recipients[].email is the address for the notifications; the user can change it.
+    - An older record without login_email is paired by its e-mail until the next save.
+    """
+    return r.get("login_email") or r.get("email") or ""
+
+
 def find(raw, rid=None, email=None):
-    """Return the recipient with the id, or with the e-mail (the login pairs the user by the Authelia e-mail)."""
+    """Return the recipient with the id, or with the login e-mail (the Authelia e-mail of the login)."""
     for r in raw["recipients"]:
-        if (rid and r.get("id") == rid) or (email and same_email(r.get("email"), email)):
+        if (rid and r.get("id") == rid) or (email and same_email(login_of(r), email)):
             return r
     return None
 
 
 def email_taken(raw, email, rid=None):
-    """Return the other recipient (not the one with rid) that already has the e-mail, or None."""
+    """Return the other recipient (not the one with rid) that already has the login e-mail, or None."""
     for r in raw["recipients"]:
-        if r.get("id") != rid and same_email(r.get("email"), email):
+        if r.get("id") != rid and same_email(login_of(r), email):
             return r
     return None
 
@@ -628,11 +638,14 @@ def page(ident, title, body, msg="", errors=()):
 def recipient_form(ident, raw, r, admin_view, active=None, errors=()):
     cfg = resolved(raw)
     if admin_view:
-        email_field = (f'<label>E-mail (podľa neho sa používateľ prihlási cez Authelia)<br>'
-                       f'<input type="email" name="email" required value="{esc(r.get("email", ""))}"></label>')
+        login_field = (f'<label>E-mail prihlásenia (Authelia)<br>'
+                       f'<input type="email" name="login_email" required value="{esc(login_of(r))}"></label>')
     else:  # the own record is paired by the Authelia e-mail, so the user cannot change it
-        email_field = (f'<label>E-mail (z prihlásenia, zmení ho admin)<br>'
-                       f'<input type="email" name="email" readonly value="{esc(ident.email or r.get("email", ""))}"></label>')
+        login_field = (f'<label>E-mail prihlásenia (Authelia, nedá sa zmeniť)<br>'
+                       f'<input type="email" readonly value="{esc(ident.email or login_of(r))}"></label>')
+    notify = r.get("email") or (login_of(r) if admin_view else ident.email or login_of(r))
+    email_field = (f'{login_field}<label>E-mail na upozornenia (predvolene e-mail prihlásenia)<br>'
+                   f'<input type="email" name="email" required value="{esc(notify)}"></label>')
     manage = admin_view  # the own page of an admin is the same as the page of every user
     shown = visible_modules(cfg, r, False)  # everybody sees only the allowed modules and features, also the admin
     modules = "".join(
@@ -788,11 +801,12 @@ def recipient_from_form(form, old, cfg, admin_view, admin=False):
     - The form shows and parses only the allowed modules and features, also for an admin.
     """
     r = dict(old)
-    r.pop("username", None)  # older versions paired the user by the Authelia login; now the e-mail does it
-    r["email"] = form.get("email", "").strip().lower()
+    r.pop("username", None)  # older versions paired the user by the Authelia login; now login_email does it
+    r["email"] = form.get("email", "").strip().lower() or login_of(old)  # empty = the login e-mail
     r["name"] = form.get("name", "").strip()
     r["enabled"] = "enabled" in form
     if admin_view:
+        r["login_email"] = form.get("login_email", "").strip().lower() or login_of(old) or r["email"]
         r["allowed"] = allowed_from_form(form, cfg)
     subs = json.loads(json.dumps(old.get("subscriptions") or {}))
     for key, m, feats in visible_modules(cfg, old, False):
@@ -843,7 +857,8 @@ def view_own(ident, raw, query):
     r = find(raw, email=ident.email)
     note = ""
     if r is None:
-        r = {"email": ident.email, "name": ident.name, "enabled": True, "subscriptions": {}}
+        r = {"login_email": ident.email, "email": ident.email, "name": ident.name, "enabled": True,
+             "subscriptions": {}}
         note = '<p class="muted">Zatiaľ nemáte odber. Vyplňte formulár a uložte ho.</p>'
     body = note + recipient_form(ident, raw, r, admin_view=False, active=query.get("tab"))
     return page(ident, "Moje nastavenia", body, query.get("msg", ""))
@@ -863,16 +878,19 @@ def save_recipient(ident, form, test_only=False):
         else:
             if rid and (own is None or own.get("id") != rid):
                 raise Response("403 Forbidden", "Môžete meniť iba vlastné nastavenia.")
-            old = own or {"id": uuid.uuid4().hex[:12], "email": ident.email}
+            old = own or {"id": uuid.uuid4().hex[:12], "login_email": ident.email, "email": ident.email}
         r = recipient_from_form(form, old, cfg, admin_view, ident.admin)
         if not admin_view:
-            r["email"] = ident.email  # the own record keeps the Authelia e-mail, else the next login would not find it
+            r["login_email"] = ident.email  # the own record keeps the Authelia e-mail, else the next login would not find it
         errors = core.recipient_errors(r, cfg, "Formulár")
         if admin_view:
             errors += allowed_errors(r["allowed"], cfg)
-        other = email_taken(raw, r["email"], r.get("id"))
+            if not core.valid_email(r["login_email"]):
+                errors.append("Formulár: e-mail prihlásenia chýba alebo nie je platný")
+        other = email_taken(raw, r["login_email"], r.get("id"))
         if other:
-            errors.append(f"E-mail {r['email']} už má iný používateľ ({other.get('name') or other.get('id')}).")
+            errors.append(f"E-mail prihlásenia {r['login_email']} už má iný používateľ "
+                          f"({other.get('name') or other.get('id')}).")
         if errors:
             title = "Upraviť používateľa" if admin_view else "Moje nastavenia"
             body = recipient_form(ident, raw, r, admin_view, errors=errors)
@@ -976,12 +994,14 @@ def view_users(ident, raw, query):
     require_admin(ident)
     cfg = resolved(raw)
     rows = ""
-    for r in sorted(raw["recipients"], key=lambda x: (x.get("email") or "").casefold()):
+    for r in sorted(raw["recipients"], key=lambda x: login_of(x).casefold()):
         subs = "; ".join(MODULES[k].summary(s) for k, s in r.get("subscriptions", {}).items() if k in MODULES)
         if not has_permissions(r, cfg):
             subs = (subs + " " if subs else "") + "(bez povolení)"
         on = r.get("enabled", True)
-        rows += f"""<tr><td data-label="E-mail" class="u-mail">{esc(r.get("email"))}</td>
+        notify = ("" if not r.get("email") or same_email(r["email"], login_of(r))
+                  else f'<br><span class="muted">upozornenia: {esc(r.get("email"))}</span>')
+        rows += f"""<tr><td data-label="E-mail" class="u-mail">{esc(login_of(r))}{notify}</td>
 <td data-label="Meno" class="u-name">{esc(r.get("name", ""))}</td><td data-label="Odber" class="u-subs">{esc(subs)}</td><td data-label="Aktívny" class="{"u-on" if on else "u-off"}">{"áno" if on else "nie"}</td>
 <td data-label="" class="act"><div class="row-actions"><a class="btn secondary" href="/admin/user?id={esc(r["id"])}">Upraviť</a>
 <form class="inline" method="post" action="/admin/users/delete" data-confirm="Naozaj chcete zmazať používateľa {esc(r.get("name") or r.get("email"))}?" data-detail="{esc(r.get("email"))}" data-ok-label="Zmazať">
@@ -989,7 +1009,8 @@ def view_users(ident, raw, query):
     add_open = " open" if not raw["recipients"] else ""  # without users the form is open at once
     body = f"""<details class="add"{add_open}><summary class="btn">+ Pridať používateľa</summary>
 <form method="post" action="/admin/users/add">{hidden("csrf", csrf_token(ident.user))}<fieldset><legend>Nový používateľ</legend>
-<label>E-mail (rovnaký ako v Authelia, podľa neho sa používateľ prihlási)<br><input type="email" name="email" required></label>
+<label>E-mail prihlásenia (rovnaký ako v Authelia)<br><input type="email" name="login_email" required></label>
+<label>E-mail na upozornenia (prázdne = e-mail prihlásenia)<br><input type="email" name="email"></label>
 <label>Meno<br><input type="text" name="name"></label>
 </fieldset>{allowed_html(cfg, {}, "Moduly a funkcionality")}<div class="add-act"><button type="submit">Pridať</button></div></form>
 </details>
@@ -1003,12 +1024,15 @@ def add_user(ident, form):
     with config_lock():
         raw = read_raw()
         cfg = resolved(raw)
-        r = {"id": uuid.uuid4().hex[:12], "email": form.get("email", "").strip().lower(),
+        login = form.get("login_email", "").strip().lower()
+        r = {"id": uuid.uuid4().hex[:12], "login_email": login, "email": form.get("email", "").strip().lower() or login,
              "name": form.get("name", "").strip(), "enabled": True, "subscriptions": {},
              "allowed": allowed_from_form(form, cfg)}
         errors = core.recipient_errors(r, cfg, "Nový používateľ") + allowed_errors(r["allowed"], cfg)
-        if email_taken(raw, r["email"]):
-            errors.append(f"E-mail {r['email']} už existuje.")
+        if not core.valid_email(login):
+            errors.append("Nový používateľ: e-mail prihlásenia chýba alebo nie je platný")
+        elif email_taken(raw, login):
+            errors.append(f"E-mail prihlásenia {login} už existuje.")
         if errors:
             raise Response("400 Bad Request", page(ident, "Používatelia", "", errors=errors))
         raw["recipients"].append(r)
@@ -1034,8 +1058,9 @@ def delete_user(ident, form):
 
 
 def user_label(r):
-    """Return the name of a recipient for the user switch: name and e-mail."""
-    parts = [r.get("name"), r.get("email")]
+    """Return the name of a recipient for the user switch: name, login e-mail and a different notification e-mail."""
+    other = f"upozornenia {r['email']}" if r.get("email") and not same_email(r["email"], login_of(r)) else ""
+    parts = [r.get("name"), login_of(r), other]
     return " · ".join(p for p in parts if p) or r.get("id", "")
 
 

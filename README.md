@@ -70,7 +70,7 @@ Adresár `./data` (`/data` v kontajneri, vlastník UID 10001) obsahuje:
 | `web_url` | Adresa Web UI pre odkaz na nastavenia odberu v e-mailoch. Prázdna hodnota = e-mail bez odkazu. |
 | `modules.<modul>` | Nastavenia modulu. `enabled: false` modul vypne. |
 | `modules.<modul>.features.<funkcionalita>` | Nastavenia funkcionality. `enabled: false` funkcionalitu vypne. |
-| `recipients[]` | Používatelia: `id`, `email` (rovnaký ako v Authelia, podľa neho Web UI spáruje prihláseného používateľa), `name`, `enabled`. Staré pole `username` sa ignoruje a pri uložení zmizne. |
+| `recipients[]` | Používatelia: `id`, `login_email` (e-mail z Authelia, podľa neho Web UI spáruje prihláseného používateľa; používateľ ho nemení, mení ho admin), `email` (adresa na upozornenia, predvolene `login_email`, používateľ si ju môže zmeniť), `name`, `enabled`. Starší záznam bez `login_email` sa páruje podľa `email`, kým ho niekto neuloží. Staré pole `username` sa ignoruje a pri uložení zmizne. |
 | `recipients[].allowed.<modul>` | Zoznam funkcionalít modulu, ktoré admin používateľovi povolil. |
 | `recipients[].calendar_token` | Tajný token odkazu na kalendár. Web UI ho vytvorí pri prvom odbere s kalendárom. |
 | `recipients[].subscriptions.<modul>` | Odber používateľa v module. Bez kľúča používateľ modul neodoberá. |
