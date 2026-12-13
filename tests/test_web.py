@@ -58,10 +58,10 @@ class WebTestCase(unittest.TestCase):
         self.send_mock = patcher.start()
         self.addCleanup(patcher.stop)
 
-    def call(self, method, path, user="eva", groups="", form=None, query="", remote_addr="172.18.0.2"):
+    def call(self, method, path, user="eva", groups="", form=None, query="", remote_addr="172.18.0.2", email=None):
         env = {"REQUEST_METHOD": method, "PATH_INFO": path, "QUERY_STRING": query,
                "HTTP_REMOTE_USER": user, "HTTP_REMOTE_GROUPS": groups,
-               "HTTP_REMOTE_EMAIL": f"{user}@example.com" if user else "",
+               "HTTP_REMOTE_EMAIL": email if email is not None else (f"{user}@example.com" if user else ""),
                "HTTP_REMOTE_NAME": user.title() if user else "", "REMOTE_ADDR": remote_addr}
         if method == "POST":
             form = dict(form) if form is not None else {}
@@ -112,11 +112,37 @@ class ReadWriteConfigTests(WebTestCase):
         self.assertTrue(os.path.isabs(
             cfg["modules"]["odpad"]["features"]["chorvatsky_grob"]["calendar_file"]))
 
-    def test_find_by_id_and_username(self):
-        raw = {"recipients": [{"id": "x1", "username": "jan", "email": "jan@example.com"}]}
+    def test_find_by_id_and_email(self):
+        raw = {"recipients": [{"id": "x1", "email": "jan@example.com"}]}
         self.assertEqual(self.web.find(raw, rid="x1")["email"], "jan@example.com")
-        self.assertEqual(self.web.find(raw, username="jan")["id"], "x1")
+        self.assertEqual(self.web.find(raw, email="jan@example.com")["id"], "x1")
         self.assertIsNone(self.web.find(raw, rid="nope"))
+        self.assertIsNone(self.web.find(raw, email="eva@example.com"))
+
+    def test_find_by_email_ignores_case_and_spaces(self):
+        raw = {"recipients": [{"id": "x1", "email": "Jan@Example.com"}]}
+        self.assertEqual(self.web.find(raw, email=" jan@example.COM ")["id"], "x1")
+
+    def test_find_with_empty_email_finds_nothing(self):
+        raw = {"recipients": [{"id": "x1", "email": ""}]}
+        self.assertIsNone(self.web.find(raw, email=""))
+
+    def test_find_ignores_the_old_username_field(self):
+        raw = {"recipients": [{"id": "x1", "username": "jan", "email": "jan@example.com"}]}
+        self.assertIsNone(self.web.find(raw, email="jan"))
+
+    def test_same_email(self):
+        self.assertTrue(self.web.same_email("A@B.cd", "a@b.CD "))
+        self.assertFalse(self.web.same_email("a@b.cd", "x@b.cd"))
+        self.assertFalse(self.web.same_email("", ""))
+        self.assertFalse(self.web.same_email(None, "a@b.cd"))
+
+    def test_email_taken_skips_the_own_record(self):
+        raw = {"recipients": [{"id": "x1", "email": "jan@example.com"}, {"id": "x2", "email": "eva@example.com"}]}
+        self.assertEqual(self.web.email_taken(raw, "JAN@example.com")["id"], "x1")
+        self.assertIsNone(self.web.email_taken(raw, "jan@example.com", "x1"))
+        self.assertEqual(self.web.email_taken(raw, "jan@example.com", "x2")["id"], "x1")
+        self.assertIsNone(self.web.email_taken(raw, "nobody@example.com"))
 
     def test_web_secret_created_once_and_reused(self):
         s1 = self.web.web_secret()
@@ -328,12 +354,21 @@ class NavLinksTests(WebTestCase):
 
 
 class PageAndFormHtmlMoreTests(WebTestCase):
-    def test_recipient_form_admin_view_has_username_field(self):
+    def test_recipient_form_admin_view_has_editable_email_and_no_username(self):
         ident = self.web.Identity({"HTTP_REMOTE_USER": "morky", "HTTP_REMOTE_GROUPS": "admins"})
         raw = self.web.read_raw()
         html = self.web.recipient_form(ident, raw, {"id": "x", "email": "a@b.cd"}, admin_view=True)
-        self.assertIn('name="username"', html)
+        self.assertNotIn('name="username"', html)
+        self.assertIn('<input type="email" name="email" required value="a@b.cd">', html)
         self.assertIn("Vývoz odpadu", html)  # the odpad module fieldset
+
+    def test_recipient_form_user_view_shows_the_login_email_read_only(self):
+        ident = self.web.Identity({"HTTP_REMOTE_USER": "eva", "HTTP_REMOTE_EMAIL": "Eva@Example.com",
+                                   "HTTP_REMOTE_GROUPS": ""})
+        raw = self.web.read_raw()
+        html = self.web.recipient_form(ident, raw, {"id": "x", "email": "old@example.com"}, admin_view=False)
+        self.assertIn('<input type="email" name="email" readonly value="eva@example.com">', html)
+        self.assertIn("zmení ho admin", html)
 
     def test_recipient_form_user_view_has_no_username_field(self):
         ident = self.web.Identity({"HTTP_REMOTE_USER": "eva", "HTTP_REMOTE_GROUPS": ""})
@@ -370,10 +405,16 @@ class RecipientFromFormTests(WebTestCase):
         self.assertTrue(r["enabled"])
         self.assertEqual(r["subscriptions"]["odpad"]["chorvatsky_grob"]["types"], ["bio"])
 
-    def test_admin_view_parses_username(self):
+    def test_admin_view_drops_the_old_username(self):
         cfg = self.web.resolved(self.web.read_raw())
-        r = self.web.recipient_from_form({"email": "a@b.cd", "username": "jan"}, {}, cfg, admin_view=True)
-        self.assertEqual(r["username"], "jan")
+        r = self.web.recipient_from_form({"email": "a@b.cd", "username": "jan"}, {"username": "old"}, cfg,
+                                         admin_view=True)
+        self.assertNotIn("username", r)
+
+    def test_form_email_is_lower_case(self):
+        cfg = self.web.resolved(self.web.read_raw())
+        r = self.web.recipient_from_form({"email": " Jan@Example.COM "}, {}, cfg, admin_view=True)
+        self.assertEqual(r["email"], "jan@example.com")
 
     def test_non_admin_view_ignores_username_field(self):
         cfg = self.web.resolved(self.web.read_raw())
@@ -1029,11 +1070,12 @@ class OwnViewAndSaveTests(WebTestCase):
         self.assertEqual(status, "303 See Other", body)
         raw = self.read_raw_config()
         self.assertEqual(raw["recipients"][0]["email"], "eva@example.com")
-        self.assertEqual(raw["recipients"][0]["username"], "eva")
+        self.assertNotIn("username", raw["recipients"][0])
 
     def test_save_validation_error_shown(self):
-        status, _, body = self.call("POST", "/save", user="eva", form={
-            "email": "not-an-email", "enabled": "on"})
+        self.write_raw_config({"recipients": [{"id": "jan1", "email": "jan@example.com", "subscriptions": {}}]})
+        status, _, body = self.call("POST", "/save", user="morky", groups="admins", form={
+            "id": "jan1", "admin_view": "1", "email": "not-an-email", "enabled": "on"})
         self.assertEqual(status, "400 Bad Request")
         self.assertIn("e-mail", body)
 
@@ -1048,7 +1090,7 @@ class OwnViewAndSaveTests(WebTestCase):
         self.write_raw_config({"recipients": [
             {"id": "jan1", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
         status, loc, _ = self.call("POST", "/save", user="morky", groups="admins", form={
-            "id": "jan1", "admin_view": "1", "username": "jan", "email": "jan2@example.com",
+            "id": "jan1", "admin_view": "1", "email": "jan2@example.com",
             "enabled": "on"})
         self.assertEqual(status, "303 See Other")
         raw = self.read_raw_config()
@@ -1059,15 +1101,61 @@ class OwnViewAndSaveTests(WebTestCase):
             "id": "nope", "admin_view": "1", "email": "a@b.cd", "enabled": "on"})
         self.assertEqual(status, "404 Not Found")
 
-    def test_save_duplicate_username_is_rejected(self):
+    def test_save_duplicate_email_is_rejected(self):
         self.write_raw_config({"recipients": [
-            {"id": "jan1", "username": "jan", "email": "jan@example.com", "subscriptions": {}},
-            {"id": "eva1", "username": "eva", "email": "eva@example.com", "subscriptions": {}}]})
+            {"id": "jan1", "email": "jan@example.com", "subscriptions": {}},
+            {"id": "eva1", "email": "eva@example.com", "subscriptions": {}}]})
         status, _, body = self.call("POST", "/save", user="morky", groups="admins", form={
-            "id": "eva1", "admin_view": "1", "username": "jan", "email": "eva@example.com",
-            "enabled": "on"})
+            "id": "eva1", "admin_view": "1", "email": "JAN@example.com", "enabled": "on"})
         self.assertEqual(status, "400 Bad Request")
-        self.assertIn("už má iný príjemca", body)
+        self.assertIn("už má iný používateľ", body)
+
+    def test_save_own_record_is_found_by_the_login_email(self):
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "email": "Eva@Example.com", "name": "Eva", "subscriptions": {}}]})
+        status, loc, body = self.call("POST", "/save", user="evka", form={
+            "id": "eva1", "email": "eva@example.com", "name": "Eva K", "enabled": "on"},
+            email="eva@example.com")
+        self.assertEqual(status, "303 See Other", body)
+        raw = self.read_raw_config()
+        self.assertEqual(len(raw["recipients"]), 1)
+        self.assertEqual(raw["recipients"][0]["name"], "Eva K")
+        self.assertEqual(raw["recipients"][0]["email"], "eva@example.com")
+
+    def test_save_own_record_keeps_the_login_email(self):
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "email": "eva@example.com", "subscriptions": {}}]})
+        status, _, body = self.call("POST", "/save", user="eva", form={
+            "id": "eva1", "email": "other@example.com", "enabled": "on"})
+        self.assertEqual(status, "303 See Other", body)
+        self.assertEqual(self.read_raw_config()["recipients"][0]["email"], "eva@example.com")
+
+    def test_save_own_record_drops_the_old_username(self):
+        self.write_raw_config({"recipients": [
+            {"id": "eva1", "username": "eva", "email": "eva@example.com", "subscriptions": {}}]})
+        status, _, body = self.call("POST", "/save", user="eva", form={"id": "eva1", "enabled": "on"})
+        self.assertEqual(status, "303 See Other", body)
+        self.assertNotIn("username", self.read_raw_config()["recipients"][0])
+
+    def test_login_with_other_username_but_same_email_sees_the_record(self):
+        self.write_raw_config({"recipients": [
+            {"id": "w1", "email": "wolf@example.com", "name": "Wolf", "subscriptions": {}}]})
+        status, _, body = self.call("GET", "/", user="wolfana", email="Wolf@Example.com")
+        self.assertEqual(status, "200 OK")
+        self.assertNotIn("Zatiaľ nemáte odber", body)
+        self.assertIn('value="Wolf"', body)
+
+    def test_login_with_the_old_username_but_other_email_sees_no_record(self):
+        self.write_raw_config({"recipients": [
+            {"id": "e1", "username": "eva", "email": "eva@gmail.com", "subscriptions": {}}]})
+        status, _, body = self.call("GET", "/", user="eva", email="eva@example.com")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("Zatiaľ nemáte odber", body)
+
+    def test_login_without_email_is_unauthorized(self):
+        status, _, body = self.call("GET", "/", user="eva", email="")
+        self.assertEqual(status, "401 Unauthorized")
+        self.assertIn("Remote-Email", body)
 
     def test_test_mail_route_sends_without_saving(self):
         self.write_raw_config({"admin_email": "admin@example.com",
@@ -1122,16 +1210,17 @@ class AdminUsersTests(WebTestCase):
 
     def test_add_user_creates_recipient(self):
         status, loc, _ = self.call("POST", "/admin/users/add", user="morky", groups="admins", form={
-            "username": "jan", "email": "jan@example.com", "name": "Ján"})
+            "email": "Jan@Example.com", "name": "Ján"})
         self.assertEqual(status, "303 See Other")
         raw = self.read_raw_config()
-        self.assertEqual(raw["recipients"][0]["username"], "jan")
+        self.assertEqual(raw["recipients"][0]["email"], "jan@example.com")
+        self.assertNotIn("username", raw["recipients"][0])
 
-    def test_add_user_duplicate_username_rejected(self):
+    def test_add_user_duplicate_email_rejected(self):
         self.write_raw_config({"recipients": [
-            {"id": "j", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
+            {"id": "j", "email": "jan@example.com", "subscriptions": {}}]})
         status, _, body = self.call("POST", "/admin/users/add", user="morky", groups="admins", form={
-            "username": "jan", "email": "jan2@example.com"})
+            "email": "JAN@example.com"})
         self.assertEqual(status, "400 Bad Request")
         self.assertIn("už existuje", body)
 
@@ -1163,7 +1252,8 @@ class AdminUsersTests(WebTestCase):
         self.write_raw_config({"recipients": [
             {"id": "j", "username": "jan", "email": "jan@example.com", "subscriptions": {}}]})
         _, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
-        row_start = body.index('<td data-label="Login" class="u-login">jan</td>')
+        self.assertNotIn("u-login", body)
+        row_start = body.index('<td data-label="E-mail" class="u-mail">jan@example.com</td>')
         row_html = body[row_start:body.index("</tr>", row_start)]
         self.assertIn('<td data-label="" class="act">', row_html)
         actions_start = row_html.index('<div class="row-actions">')
@@ -1190,7 +1280,7 @@ class AdminUsersTests(WebTestCase):
         status, _, body = self.call("GET", "/admin/users", user="morky", groups="admins")
         self.assertEqual(status, "200 OK")
         self.assertIn('<table class="list users">', body)
-        self.assertIn('<td data-label="Login" class="u-login">jan</td>', body)
+        self.assertNotIn('data-label="Login"', body)
         self.assertIn('<td data-label="E-mail" class="u-mail">jan@example.com</td>', body)
         self.assertIn('<td data-label="Meno" class="u-name">Jan</td>', body)
         self.assertIn('data-label="Odber" class="u-subs"', body)
@@ -1214,7 +1304,7 @@ class AdminUsersTests(WebTestCase):
         self.assertIn("table.list.users td{display:block;grid-column:1;padding:0;text-align:left;"
                       "overflow-wrap:anywhere}", mobile)
         self.assertIn("table.list.users td::before{content:none}", mobile)
-        self.assertIn("table.list.users td:empty,table.list.users td.u-login,table.list.users td.u-on{display:none}",
+        self.assertIn("table.list.users td:empty,table.list.users td.u-on{display:none}",
                       mobile)
         self.assertIn('table.list.users td.u-off::before{content:"Aktívny: "}', mobile)
         self.assertIn("table.list.users td.act{grid-column:2;grid-row:1/span 4}", mobile)
@@ -1649,7 +1739,7 @@ class AppDispatchTests(WebTestCase):
 
     def test_post_too_large_payload_413(self):
         env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/save", "HTTP_REMOTE_USER": "eva",
-               "HTTP_REMOTE_GROUPS": "", "CONTENT_LENGTH": str(200_000),
+               "HTTP_REMOTE_EMAIL": "eva@example.com", "HTTP_REMOTE_GROUPS": "", "CONTENT_LENGTH": str(200_000),
                "wsgi.input": io.BytesIO(b"x" * 200_000), "REMOTE_ADDR": "172.18.0.2"}
         out = {}
         body = b"".join(self.web.app(env, lambda s, h: out.update(status=s)))
@@ -1657,7 +1747,7 @@ class AppDispatchTests(WebTestCase):
 
     def test_post_bad_csrf_is_forbidden(self):
         env = {"REQUEST_METHOD": "POST", "PATH_INFO": "/save", "HTTP_REMOTE_USER": "eva",
-               "HTTP_REMOTE_GROUPS": "", "REMOTE_ADDR": "172.18.0.2"}
+               "HTTP_REMOTE_EMAIL": "eva@example.com", "HTTP_REMOTE_GROUPS": "", "REMOTE_ADDR": "172.18.0.2"}
         data = b"csrf=wrong"
         env["CONTENT_LENGTH"] = str(len(data))
         env["wsgi.input"] = io.BytesIO(data)
@@ -1808,8 +1898,9 @@ class RecipientFormTabsTests(WebTestCase):
         self.assertIn('id="tab_page_povolenia"', body)
 
     def test_an_error_opens_the_tab_with_the_error_badge(self):
-        status, _, body = self.call("POST", "/save", user="eva", form={
-            "id": "eva1", "email": "not-an-email", "enabled": "on"})
+        self.write_raw_config({"recipients": [{"id": "eva1", "email": "eva@example.com", "subscriptions": {}}]})
+        status, _, body = self.call("POST", "/save", user="morky", groups="admins", form={
+            "id": "eva1", "admin_view": "1", "email": "not-an-email", "enabled": "on"})
         self.assertEqual(status, "400 Bad Request")
         self.assertIn('id="tab_page_kontakt" value="kontakt" checked', body)
         self.assertRegex(body, r'for="tab_page_kontakt" class="tab-l">Kontakt <span class="tab-b tab-b-err"')
@@ -1926,9 +2017,9 @@ class DropUnallowedTests(WebTestCase):
 
 
 class UserLabelTests(WebTestCase):
-    def test_name_email_and_login(self):
+    def test_name_and_email_without_the_old_login(self):
         self.assertEqual(self.web.user_label({"name": "Ján", "email": "j@x.sk", "username": "jan"}),
-                         "Ján · j@x.sk · login jan")
+                         "Ján · j@x.sk")
 
     def test_without_login_and_name(self):
         self.assertEqual(self.web.user_label({"name": "Jarka", "email": "j@x.sk", "username": ""}), "Jarka · j@x.sk")
